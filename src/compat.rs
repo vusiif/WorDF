@@ -13,10 +13,12 @@ pub fn detect_format(bytes: &[u8]) -> InputFormat {
     }
 }
 
+#[cfg(feature = "rwml-render")]
 pub fn convert_route_a_doc_rwml(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
     convert_route_a_doc_rwml_with_fonts(bytes, &[])
 }
 
+#[cfg(feature = "rwml-render")]
 pub fn convert_route_a_doc_rwml_with_fonts(
     bytes: &[u8],
     fonts: &[Vec<u8>],

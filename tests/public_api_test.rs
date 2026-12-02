@@ -374,6 +374,7 @@ fn test_consumer_convert_binary_doc_route_b_sample() {
     );
 }
 
+#[cfg(feature = "pages")]
 #[test]
 fn test_consumer_pages_slice_export_api() {
     let docx = make_test_docx("Page 1 text");
@@ -395,6 +396,7 @@ fn test_consumer_pages_slice_export_api() {
     assert_eq!(err.kind, ConversionErrorKind::PageOutOfRange);
 }
 
+#[cfg(feature = "decrypt")]
 #[test]
 fn test_consumer_encrypted_docx_roundtrip_api() {
     let docx = make_test_docx("Secret Document Protected Content");
@@ -432,12 +434,16 @@ fn test_consumer_encrypted_docx_roundtrip_api() {
     assert!(res.page_count >= 1);
 
     // 4. Document analysis with password
-    let analysis_res = wordf::analyze_document(&encrypted_cfb, &opts_correct)
-        .expect("Analysis with correct password must succeed");
-    assert_eq!(analysis_res.format_name, "OOXML DOCX");
-    assert_eq!(analysis_res.paragraph_count, 1);
+    #[cfg(feature = "analyze")]
+    {
+        let analysis_res = wordf::analyze_document(&encrypted_cfb, &opts_correct)
+            .expect("Analysis with correct password must succeed");
+        assert_eq!(analysis_res.format_name, "OOXML DOCX");
+        assert_eq!(analysis_res.paragraph_count, 1);
+    }
 }
 
+#[cfg(feature = "metadata")]
 #[test]
 fn test_consumer_metadata_injection_and_pdf_info() {
     let docx = make_test_docx("Metadata Test Document Content");
@@ -475,16 +481,19 @@ fn test_consumer_metadata_injection_and_pdf_info() {
     );
 
     // Analysis mode check
-    let analysis =
-        wordf::analyze_document(&docx, &opts).expect("Analyze with metadata must succeed");
-    assert_eq!(
-        analysis.metadata.title.as_deref(),
-        Some("Annual Financial Report 2026")
-    );
-    assert_eq!(
-        analysis.metadata.author.as_deref(),
-        Some("Finance Department")
-    );
+    #[cfg(feature = "analyze")]
+    {
+        let analysis =
+            wordf::analyze_document(&docx, &opts).expect("Analyze with metadata must succeed");
+        assert_eq!(
+            analysis.metadata.title.as_deref(),
+            Some("Annual Financial Report 2026")
+        );
+        assert_eq!(
+            analysis.metadata.author.as_deref(),
+            Some("Finance Department")
+        );
+    }
 }
 
 #[test]
@@ -496,4 +505,89 @@ fn test_conversion_options_debug_redacts_password() {
     let debug_str = format!("{:?}", opts);
     assert!(!debug_str.contains("SuperSecret123!"));
     assert!(debug_str.contains("<redacted>"));
+}
+
+fn make_encrypted_binary_doc_cfb(fib_flags: u16) -> Vec<u8> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut comp = cfb::CompoundFile::create(&mut cursor).unwrap();
+        let mut stream = comp.create_new_stream("/WordDocument").unwrap();
+        let mut fib_header = [0u8; 32];
+        // wIdent for Word 97-2003 binary DOC (0xA5EC)
+        fib_header[0..2].copy_from_slice(&0xA5ECu16.to_le_bytes());
+        // nFib
+        fib_header[2..4].copy_from_slice(&0x00C1u16.to_le_bytes());
+        // FIB flags at offset 10..12 (0x0100 = fEncrypted, 0x8000 = fObfuscated)
+        fib_header[10..12].copy_from_slice(&fib_flags.to_le_bytes());
+        stream.write_all(&fib_header).unwrap();
+    }
+    cursor.into_inner()
+}
+
+#[test]
+fn test_consumer_reject_encrypted_binary_doc_fib_flags() {
+    for flag in [0x0100u16, 0x8000u16] {
+        let encrypted_doc = make_encrypted_binary_doc_cfb(flag);
+        let options = ConversionOptions::default();
+        let err = convert(&encrypted_doc, &options).unwrap_err();
+        assert_eq!(
+            err.kind,
+            ConversionErrorKind::Encrypted,
+            "Binary DOC with FIB flag 0x{:04X} must return Encrypted in all builds",
+            flag
+        );
+    }
+}
+
+#[cfg(not(feature = "decrypt"))]
+#[test]
+fn test_consumer_password_without_decrypt_feature_returns_unsupported_capability() {
+    let docx = make_test_docx("Password capability check");
+    let secret = "SuperSecretLeakCheck2026!";
+    let opts = ConversionOptions {
+        password: Some(secret.to_string()),
+        ..Default::default()
+    };
+
+    let err = convert(&docx, &opts)
+        .expect_err("Explicit password without decrypt feature must return UnsupportedCapability");
+    assert_eq!(err.kind, ConversionErrorKind::UnsupportedCapability);
+    assert!(
+        !err.message.contains(secret),
+        "Error message must not leak plaintext password: {}",
+        err.message
+    );
+}
+
+#[cfg(not(feature = "pages"))]
+#[test]
+fn test_consumer_pages_without_pages_feature_returns_unsupported_capability() {
+    let docx = make_test_docx("Pages capability check");
+    let opts = ConversionOptions {
+        pages: Some(vec![0]),
+        ..Default::default()
+    };
+
+    let err = convert(&docx, &opts)
+        .expect_err("Explicit pages without pages feature must return UnsupportedCapability");
+    assert_eq!(err.kind, ConversionErrorKind::UnsupportedCapability);
+}
+
+#[cfg(not(feature = "metadata"))]
+#[test]
+fn test_consumer_metadata_without_metadata_feature_returns_unsupported_capability() {
+    let docx = make_test_docx("Metadata capability check");
+    let opts = ConversionOptions {
+        metadata: Some(wordf::DocumentMetadata {
+            title: Some("Restricted Metadata Title".to_string()),
+            author: None,
+            subject: None,
+            keywords: None,
+        }),
+        ..Default::default()
+    };
+
+    let err = convert(&docx, &opts)
+        .expect_err("Explicit metadata without metadata feature must return UnsupportedCapability");
+    assert_eq!(err.kind, ConversionErrorKind::UnsupportedCapability);
 }

@@ -10,10 +10,13 @@ pub fn convert_doc_route_b(
     bytes: &[u8],
     options: &ConversionOptions,
 ) -> Result<ConversionOutput, ConversionError> {
-    let doc_meta = crate::metadata::doc::extract_doc_metadata(bytes);
-    let merged_meta = match &options.metadata {
-        Some(overrides) => doc_meta.merge_with_overrides(overrides),
-        None => doc_meta,
+    #[cfg(feature = "metadata")]
+    let merged_meta = {
+        let doc_meta = crate::metadata::doc::extract_doc_metadata(bytes);
+        match &options.metadata {
+            Some(overrides) => doc_meta.merge_with_overrides(overrides),
+            None => doc_meta,
+        }
     };
 
     let document = rwml::Document::open(bytes).map_err(|e| ConversionError {
@@ -26,14 +29,18 @@ pub fn convert_doc_route_b(
         message: format!("rwml DOCX bridge export error: {:?}", e),
     })?;
 
-    let mut opts_with_meta = options.clone();
-    opts_with_meta.metadata = if merged_meta.is_empty() {
-        None
-    } else {
-        Some(merged_meta)
+    #[cfg(feature = "metadata")]
+    let mut output = {
+        let mut opts_with_meta = options.clone();
+        opts_with_meta.metadata = if merged_meta.is_empty() {
+            None
+        } else {
+            Some(merged_meta)
+        };
+        convert_docx_route_c(&docx_bytes, &opts_with_meta)?
     };
-
-    let mut output = convert_docx_route_c(&docx_bytes, &opts_with_meta)?;
+    #[cfg(not(feature = "metadata"))]
+    let mut output = convert_docx_route_c(&docx_bytes, options)?;
 
     output.warnings.insert(
         0,
@@ -73,10 +80,24 @@ pub fn convert_docx_route_c(
         });
     }
 
+    #[cfg(not(feature = "pages"))]
+    if options.pages.is_some() {
+        return Err(ConversionError {
+            kind: ConversionErrorKind::UnsupportedCapability,
+            message: "Page range selection is disabled in this build (enable the 'pages' feature)."
+                .to_string(),
+        });
+    }
+
+    #[cfg(feature = "pages")]
+    let page_filter = options.pages.as_deref();
+    #[cfg(not(feature = "pages"))]
+    let page_filter: Option<&[usize]> = None;
+
     let (pdf_bytes, raw_page_count) =
         docxide_pdf::convert_docx_bytes_to_pdf_bytes_with_page_filter(
             final_docx.as_ref(),
-            options.pages.as_deref(),
+            page_filter,
         )
         .map_err(|e| {
             let msg = format!("docxide-pdf render error: {:?}", e);

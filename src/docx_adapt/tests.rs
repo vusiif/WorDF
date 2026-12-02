@@ -73,6 +73,7 @@ fn test_adapt_docx_styles_xml_injection() {
     );
 }
 
+#[cfg(feature = "metadata")]
 #[test]
 fn test_single_pass_cjk_and_metadata_injection() {
     let mut buf = Cursor::new(Vec::new());

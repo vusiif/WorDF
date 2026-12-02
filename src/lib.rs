@@ -1,6 +1,7 @@
 //! WorDF: Independent DOC / DOCX to PDF converter in Rust
 //! License: GPL-3.0-or-later
 
+#[cfg(feature = "analyze")]
 pub mod analyze;
 pub mod backend;
 pub mod compat;
@@ -9,13 +10,17 @@ pub mod docx_adapt;
 pub mod font;
 pub mod format;
 pub mod metadata;
+#[cfg(feature = "pages")]
 pub mod pages;
+#[cfg(feature = "cli")]
 pub mod report;
+#[cfg(feature = "cli")]
 pub mod transaction;
 
 use std::error::Error;
 use std::fmt;
 
+#[cfg(feature = "analyze")]
 pub use analyze::{analyze_document, DocumentAnalysis};
 pub use compat::*;
 pub use font::{
@@ -24,6 +29,7 @@ pub use font::{
     EMBEDDED_CJK_FONT_BYTES, EMBEDDED_CJK_FONT_NAME, EMBEDDED_CJK_FONT_NAME_ALT,
 };
 pub use metadata::DocumentMetadata;
+#[cfg(feature = "pages")]
 pub use pages::PageRange;
 
 /// Input format explicit declaration or automatic detection.
@@ -235,14 +241,51 @@ pub fn convert(
         });
     }
 
+    #[cfg(feature = "pages")]
     if let Some(ref pages) = options.pages {
         pages::validate_page_indices(pages)?;
     }
+    #[cfg(not(feature = "pages"))]
+    if options.pages.is_some() {
+        return Err(ConversionError {
+            kind: ConversionErrorKind::UnsupportedCapability,
+            message: "Page range selection is disabled in this build (enable the 'pages' feature)."
+                .to_string(),
+        });
+    }
 
+    #[cfg(not(feature = "metadata"))]
+    if options.metadata.is_some() {
+        return Err(ConversionError {
+            kind: ConversionErrorKind::UnsupportedCapability,
+            message:
+                "Custom PDF metadata overrides are disabled in this build (enable the 'metadata' feature)."
+                    .to_string(),
+        });
+    }
+
+    #[cfg(not(feature = "decrypt"))]
+    if options.password.is_some() {
+        return Err(ConversionError {
+            kind: ConversionErrorKind::UnsupportedCapability,
+            message:
+                "Password decryption is disabled in this build (enable the 'decrypt' feature)."
+                    .to_string(),
+        });
+    }
+
+    #[cfg(feature = "decrypt")]
     let decrypted_holder = crypto::decrypt_office_document(input, options.password.as_deref())?;
+    #[cfg(feature = "decrypt")]
     let effective_input: &[u8] = match decrypted_holder.as_deref() {
         Some(d) => d,
         None => input,
+    };
+
+    #[cfg(not(feature = "decrypt"))]
+    let effective_input: &[u8] = {
+        crypto::reject_if_encrypted(input)?;
+        input
     };
 
     let (fmt, mut pre_warnings) =

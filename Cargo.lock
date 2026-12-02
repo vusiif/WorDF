@@ -1627,7 +1627,15 @@ dependencies = [
  "rwml",
  "sha1",
  "sha2",
+ "wordf-cjk-font",
  "zip 2.6.1",
+ "zstd",
+]
+
+[[package]]
+name = "wordf-cjk-font"
+version = "1.1.0"
+dependencies = [
  "zstd",
 ]
 

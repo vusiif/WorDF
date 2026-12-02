@@ -78,12 +78,16 @@ pub fn adapt_docx_with_resolver_and_metadata<'a>(
         message: format!("Corrupt DOCX package: {}", e),
     })?;
 
+    #[cfg(feature = "metadata")]
     let core_xml = metadata.filter(|m| !m.is_empty()).map(|meta| {
         let merged =
             crate::metadata::docx::extract_docx_metadata(docx_bytes).merge_with_overrides(meta);
         crate::metadata::docx::build_core_properties_xml(&merged)
     });
+    #[cfg(feature = "metadata")]
     let mut replaced_core = false;
+    #[cfg(not(feature = "metadata"))]
+    let _ = metadata;
 
     let mut out_buf = Cursor::new(Vec::with_capacity(docx_bytes.len()));
     let mut writer = ZipWriter::new(&mut out_buf);
@@ -196,6 +200,7 @@ pub fn adapt_docx_with_resolver_and_metadata<'a>(
             }
         }
 
+        #[cfg(feature = "metadata")]
         if let Some(ref new_core) = core_xml {
             if name == "docProps/core.xml" {
                 write_zip_entry(
@@ -229,6 +234,7 @@ pub fn adapt_docx_with_resolver_and_metadata<'a>(
         })?;
     }
 
+    #[cfg(feature = "metadata")]
     if let Some(ref new_core) = core_xml {
         if !replaced_core {
             write_zip_entry(

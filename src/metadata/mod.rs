@@ -1,9 +1,12 @@
 //! Document metadata model, extraction, and injection for PDF properties.
 //! License: GPL-3.0-or-later
 
+#[cfg(feature = "metadata")]
 pub mod doc;
+#[cfg(feature = "metadata")]
 pub mod docx;
 
+#[cfg(feature = "metadata")]
 use crate::format::{DOC_MAGIC, ZIP_MAGIC};
 
 /// Standard document metadata attributes injected into PDF Info and XMP.
@@ -35,6 +38,7 @@ impl DocumentMetadata {
 }
 
 /// Extract metadata from document bytes (detects DOC or DOCX automatically).
+#[cfg(feature = "metadata")]
 pub fn extract_metadata(bytes: &[u8]) -> DocumentMetadata {
     if bytes.starts_with(&ZIP_MAGIC) {
         docx::extract_docx_metadata(bytes)

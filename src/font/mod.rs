@@ -27,10 +27,6 @@ pub fn has_embedded_cjk_font() -> bool {
 }
 
 #[cfg(feature = "embedded-cjk-font")]
-const COMPRESSED_FONT_PAYLOAD: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/lxgw_wenkai_lite.zst"));
-
-#[cfg(feature = "embedded-cjk-font")]
 static DECOMPRESSED_FONT_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
 
 /// Return decompressed bytes of the built-in CJK font.
@@ -40,7 +36,7 @@ pub fn embedded_cjk_font_bytes() -> &'static [u8] {
     #[cfg(feature = "embedded-cjk-font")]
     {
         DECOMPRESSED_FONT_CACHE.get_or_init(|| {
-            zstd::decode_all(COMPRESSED_FONT_PAYLOAD)
+            zstd::decode_all(wordf_cjk_font::COMPRESSED_FONT_PAYLOAD)
                 .expect("Failed to decompress compile-time compressed embedded font payload")
         })
     }

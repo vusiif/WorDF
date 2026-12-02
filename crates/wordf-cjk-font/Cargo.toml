@@ -1,0 +1,10 @@
+[package]
+name = "wordf-cjk-font"
+version = "1.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Compile-time zstd-compressed embedded CJK fallback font asset for WorDF"
+publish = false
+
+[build-dependencies]
+zstd = "0.13"
