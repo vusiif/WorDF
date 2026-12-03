@@ -343,7 +343,7 @@ fn embed_image_xobject(
             let se = img.soft_edge.as_ref()?;
             let radius_px = se.radius * w as f32 / display_width;
             let mask_data = super::color::generate_soft_edge_mask(w, h, radius_px);
-            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&mask_data, 6);
+            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&mask_data, 1);
             let mask_ref = alloc();
             write_gray_mask_xobject(pdf, mask_ref, &compressed, w, h, true);
             Some(mask_ref)
@@ -365,7 +365,7 @@ fn embed_image_xobject(
                 if let Ok(decoded) = reader.decode() {
                     let resized = match target {
                         Some((tw, th)) => {
-                            decoded.resize_exact(tw, th, image::imageops::FilterType::Lanczos3)
+                            decoded.resize_exact(tw, th, image::imageops::FilterType::Triangle)
                         }
                         None => decoded,
                     };
@@ -449,29 +449,34 @@ fn embed_image_xobject(
                     tw,
                     th
                 );
-                decoded.resize_exact(tw, th, image::imageops::FilterType::Lanczos3)
+                decoded.resize_exact(tw, th, image::imageops::FilterType::Triangle)
             } else {
                 decoded
             };
 
-            let rgba: image::RgbaImage = decoded.to_rgba8();
-            let (w, h) = (rgba.width(), rgba.height());
-            let pixel_count = (w * h) as usize;
+            let (w, h) = (decoded.width(), decoded.height());
+            let (mut rgb_data, mut alpha_data, mut has_alpha) = if !decoded.color().has_alpha() {
+                (decoded.into_rgb8().into_raw(), Vec::new(), false)
+            } else {
+                let rgba = decoded.into_rgba8();
+                let pixel_count = (w * h) as usize;
 
-            // Single pass: split RGBA into RGB + alpha, detect transparency
-            let mut rgb_data = Vec::with_capacity(pixel_count * 3);
-            let mut alpha_data = Vec::with_capacity(pixel_count);
-            let mut has_alpha = false;
-            for p in rgba.pixels() {
-                rgb_data.push(p.0[0]);
-                rgb_data.push(p.0[1]);
-                rgb_data.push(p.0[2]);
-                let a = p.0[3];
-                alpha_data.push(a);
-                if a < 255 {
-                    has_alpha = true;
+                // Single pass: split RGBA into RGB + alpha, detect transparency
+                let mut rgb_data = Vec::with_capacity(pixel_count * 3);
+                let mut alpha_data = Vec::with_capacity(pixel_count);
+                let mut has_alpha = false;
+                for p in rgba.pixels() {
+                    rgb_data.push(p.0[0]);
+                    rgb_data.push(p.0[1]);
+                    rgb_data.push(p.0[2]);
+                    let a = p.0[3];
+                    alpha_data.push(a);
+                    if a < 255 {
+                        has_alpha = true;
+                    }
                 }
-            }
+                (rgb_data, alpha_data, has_alpha)
+            };
             if let Some((bright, contrast)) = img.lum {
                 apply_lum(&mut rgb_data, bright, contrast);
             }
@@ -491,7 +496,7 @@ fn embed_image_xobject(
             }
 
             let smask_ref = if has_alpha {
-                let compressed_alpha = miniz_oxide::deflate::compress_to_vec_zlib(&alpha_data, 6);
+                let compressed_alpha = miniz_oxide::deflate::compress_to_vec_zlib(&alpha_data, 1);
                 let mask_ref = alloc();
                 // Alpha mask: no interpolate (matches Word's output on case12).
                 write_gray_mask_xobject(pdf, mask_ref, &compressed_alpha, w, h, false);
@@ -500,21 +505,29 @@ fn embed_image_xobject(
                 None
             };
 
-            // Try both JPEG and Flate, pick whichever is smaller.
-            // JPEG wins for photographic content; Flate wins for synthetic/chart images.
-            let compressed_rgb = miniz_oxide::deflate::compress_to_vec_zlib(&rgb_data, 6);
-            let rgb = image::RgbImage::from_raw(w, h, rgb_data)
-                .expect("RGB data size matches dimensions");
-            let jpeg_buf = encode_jpeg(&rgb);
-
-            let use_jpeg = jpeg_buf
-                .as_ref()
-                .is_some_and(|j| j.len() < compressed_rgb.len());
-
-            let (filter, data) = if use_jpeg {
-                (Filter::DctDecode, jpeg_buf.unwrap())
+            // For large opaque images, encode directly as JPEG to avoid redundant full deflate;
+            // for small or transparent images, compare fast deflate (level 1) vs JPEG.
+            let pixel_count = (w as u64) * (h as u64);
+            let (filter, data) = if !has_alpha && pixel_count >= 65_536 {
+                let rgb = image::RgbImage::from_raw(w, h, rgb_data)
+                    .expect("RGB data size matches dimensions");
+                if let Some(jpeg_buf) = encode_jpeg(&rgb) {
+                    (Filter::DctDecode, jpeg_buf)
+                } else {
+                    let compressed_rgb =
+                        miniz_oxide::deflate::compress_to_vec_zlib(rgb.as_raw(), 1);
+                    (Filter::FlateDecode, compressed_rgb)
+                }
             } else {
-                (Filter::FlateDecode, compressed_rgb)
+                let compressed_rgb = miniz_oxide::deflate::compress_to_vec_zlib(&rgb_data, 1);
+                let rgb = image::RgbImage::from_raw(w, h, rgb_data)
+                    .expect("RGB data size matches dimensions");
+                let jpeg_buf = encode_jpeg(&rgb);
+                if let Some(jpeg_buf) = jpeg_buf.filter(|j| j.len() < compressed_rgb.len()) {
+                    (Filter::DctDecode, jpeg_buf)
+                } else {
+                    (Filter::FlateDecode, compressed_rgb)
+                }
             };
             write_image_xobject(pdf, xobj_ref, &data, filter, w, h, smask_ref);
         }

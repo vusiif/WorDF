@@ -151,14 +151,14 @@ mod tests {
     }
 }
 
-fn font_ext(path: &Path) -> Option<String> {
+fn is_font_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-}
-
-fn is_font_file(path: &Path) -> bool {
-    matches!(font_ext(path).as_deref(), Some("ttf" | "otf" | "ttc"))
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("ttf")
+                || e.eq_ignore_ascii_case("otf")
+                || e.eq_ignore_ascii_case("ttc")
+        })
 }
 
 fn scan_font_dirs() -> FontLookup {
@@ -178,7 +178,11 @@ fn scan_font_dirs() -> FontLookup {
     } else {
         load_cache()
     };
-    let mut new_cache = FontCache::default();
+    let mut new_cache = if no_cache {
+        None
+    } else {
+        Some(FontCache::default())
+    };
     let mut files_scanned: u32 = 0;
     let mut dirs_cached: u32 = 0;
     let mut dirs_scanned: u32 = 0;
@@ -197,11 +201,20 @@ fn scan_font_dirs() -> FontLookup {
         let mut subdirs = Vec::new();
         let mut font_files = Vec::new();
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                subdirs.push(path);
-            } else if is_font_file(&path) {
-                font_files.push(path);
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                subdirs.push(entry.path());
+            } else if ft.is_symlink() {
+                let path = entry.path();
+                if path.is_dir() {
+                    subdirs.push(path);
+                } else if is_font_file(&path) {
+                    font_files.push(path);
+                }
+            } else if ft.is_file() && is_font_file(Path::new(&entry.file_name())) {
+                font_files.push(entry.path());
             }
         }
         stack.extend(subdirs);
@@ -210,37 +223,36 @@ fn scan_font_dirs() -> FontLookup {
             continue;
         }
 
-        let current_mtime = dir_mtime(&dir);
-
-        if let Some(&cached_mtime) = cache.dir_mtimes.get(&dir)
-            && cached_mtime == current_mtime
-        {
-            dirs_cached += 1;
-            new_cache.dir_mtimes.insert(dir.clone(), current_mtime);
-            for file_path in &font_files {
-                if let Some(cached_file) = cache.files.get(file_path) {
-                    for face in &cached_file.faces {
-                        let tier = if face.off_weight {
-                            &mut off_weight_index
-                        } else if face.mac_roman_only {
-                            &mut mac_roman_index
-                        } else {
-                            &mut index
-                        };
-                        tier.entry((face.family.to_lowercase(), face.bold, face.italic))
-                            .or_insert((file_path.clone(), face.face_index));
+        if let Some(ref mut nc) = new_cache {
+            let current_mtime = dir_mtime(&dir);
+            if let Some(&cached_mtime) = cache.dir_mtimes.get(&dir)
+                && cached_mtime == current_mtime
+            {
+                dirs_cached += 1;
+                nc.dir_mtimes.insert(dir.clone(), current_mtime);
+                for file_path in &font_files {
+                    if let Some(cached_file) = cache.files.get(file_path) {
+                        for face in &cached_file.faces {
+                            let tier = if face.off_weight {
+                                &mut off_weight_index
+                            } else if face.mac_roman_only {
+                                &mut mac_roman_index
+                            } else {
+                                &mut index
+                            };
+                            tier.entry((face.family.to_lowercase(), face.bold, face.italic))
+                                .or_insert_with(|| (file_path.clone(), face.face_index));
+                        }
+                        nc.files.insert(file_path.clone(), cached_file.clone());
                     }
-                    new_cache
-                        .files
-                        .insert(file_path.clone(), cached_file.clone());
                 }
+                continue;
             }
-            continue;
+            nc.dir_mtimes.insert(dir, current_mtime);
         }
 
         // Directory changed — scan all font files in it
         dirs_scanned += 1;
-        new_cache.dir_mtimes.insert(dir, current_mtime);
         for file_path in font_files {
             files_scanned += 1;
             let Ok(file) = fs::File::open(&file_path) else {
@@ -250,7 +262,7 @@ fn scan_font_dirs() -> FontLookup {
                 continue;
             };
             let face_count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
-            let mut faces = Vec::new();
+            let mut faces = new_cache.as_ref().map(|_| Vec::new());
             for face_idx in 0..face_count {
                 if let Some((families, bold, italic, mac_roman_only, off_weight)) =
                     read_font_style(&data, face_idx)
@@ -264,19 +276,23 @@ fn scan_font_dirs() -> FontLookup {
                             &mut index
                         };
                         tier.entry((family.to_lowercase(), bold, italic))
-                            .or_insert((file_path.clone(), face_idx));
-                        faces.push(CachedFace {
-                            family,
-                            bold,
-                            italic,
-                            face_index: face_idx,
-                            mac_roman_only,
-                            off_weight,
-                        });
+                            .or_insert_with(|| (file_path.clone(), face_idx));
+                        if let Some(ref mut f) = faces {
+                            f.push(CachedFace {
+                                family,
+                                bold,
+                                italic,
+                                face_index: face_idx,
+                                mac_roman_only,
+                                off_weight,
+                            });
+                        }
                     }
                 }
             }
-            new_cache.files.insert(file_path, CachedFile { faces });
+            if let (Some(nc), Some(faces)) = (new_cache.as_mut(), faces) {
+                nc.files.insert(file_path, CachedFile { faces });
+            }
         }
     }
 
@@ -292,8 +308,8 @@ fn scan_font_dirs() -> FontLookup {
     }
     let _ = MAC_ONLY_FAMILIES.set(mac_only);
 
-    if !no_cache {
-        save_cache(&new_cache);
+    if let Some(ref nc) = new_cache {
+        save_cache(nc);
     }
 
     log::info!(

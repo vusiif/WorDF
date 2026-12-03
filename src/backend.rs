@@ -65,9 +65,43 @@ pub fn convert_docx_route_c(
         );
     }
 
-    let resolver = options.font_resolver();
-    let (final_docx, cjk_count) =
+    let mut resolver = options.font_resolver();
+    let (mut final_docx, mut cjk_count) =
         adapt_docx_with_resolver_and_metadata(bytes, &resolver, options.metadata.as_ref())?;
+
+    if !crate::font::has_embedded_cjk_font()
+        && cjk_count > 0
+        && !resolver.has_fallback()
+        && resolver.primary_fallback_name.is_none()
+    {
+        if let Some((sys_name, sys_bytes)) = crate::font::system::discover_system_cjk_fallback_cached() {
+            let mut reg_names = crate::font::extract_font_family_names(sys_bytes);
+            if !reg_names.iter().any(|n| n.eq_ignore_ascii_case(sys_name)) {
+                reg_names.insert(0, sys_name.to_string());
+            }
+            docxide_pdf::register_default_embedded_font(reg_names.clone(), sys_bytes);
+
+            let mut available = resolver.available_fonts.clone();
+            for name in &reg_names {
+                if !available.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                    available.push(name.clone());
+                }
+            }
+
+            resolver = crate::font::FontResolver::from_cow(
+                resolver.fallback_chain.clone(),
+                available,
+                Some(sys_name.to_string()),
+                Some(std::borrow::Cow::Borrowed(sys_bytes)),
+            );
+
+            let (re_docx, re_cjk_count) =
+                adapt_docx_with_resolver_and_metadata(bytes, &resolver, options.metadata.as_ref())?;
+            final_docx = re_docx;
+            cjk_count = re_cjk_count;
+        }
+    }
+
     let fallback_name = resolver.primary_fallback_name.as_deref();
 
     if cjk_count > 0 && fallback_name.is_none() && resolver.fallback_chain.is_empty() {

@@ -117,22 +117,12 @@ pub fn adapt_xml_text_with_resolver(
     let mut out = String::with_capacity(xml.len() + 1024);
     let mut total_cjk = 0;
     let mut cursor = 0;
+    let mut next_comment: Option<usize> = xml.find("<!--");
 
     while cursor < xml.len() {
-        if let Some(c_rel) = xml[cursor..].find("<!--") {
-            let abs_c_start = cursor + c_rel;
-            let r_start_opt = xml[cursor..].find("<w:r");
-            let should_skip_comment = match r_start_opt {
-                Some(r_rel) => abs_c_start < cursor + r_rel,
-                None => true,
-            };
-            if should_skip_comment {
-                if let Some(c_end_rel) = xml[abs_c_start + 4..].find("-->") {
-                    let abs_c_end = abs_c_start + 4 + c_end_rel + 3;
-                    out.push_str(&xml[cursor..abs_c_end]);
-                    cursor = abs_c_end;
-                    continue;
-                }
+        if let Some(c) = next_comment {
+            if c < cursor {
+                next_comment = xml[cursor..].find("<!--").map(|rel| cursor + rel);
             }
         }
 
@@ -140,6 +130,19 @@ pub fn adapt_xml_text_with_resolver(
             break;
         };
         let abs_r_start = cursor + r_rel;
+
+        if let Some(abs_c_start) = next_comment {
+            if abs_c_start < abs_r_start {
+                if let Some(c_end_rel) = xml[abs_c_start + 4..].find("-->") {
+                    let abs_c_end = abs_c_start + 4 + c_end_rel + 3;
+                    out.push_str(&xml[cursor..abs_c_end]);
+                    cursor = abs_c_end;
+                    continue;
+                } else {
+                    next_comment = None;
+                }
+            }
+        }
         let after_wr = abs_r_start + 4;
 
         if after_wr < xml.len() {

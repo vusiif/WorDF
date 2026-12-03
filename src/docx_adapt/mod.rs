@@ -67,6 +67,30 @@ pub fn adapt_docx_cjk_with_resolver<'a>(
     adapt_docx_with_resolver_and_metadata(docx_bytes, resolver, None)
 }
 
+fn ensure_writer<'a>(
+    writer: &'a mut Option<ZipWriter<Cursor<Vec<u8>>>>,
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    upto_index: usize,
+    capacity: usize,
+) -> Result<&'a mut ZipWriter<Cursor<Vec<u8>>>, ConversionError> {
+    if writer.is_none() {
+        let mut w = ZipWriter::new(Cursor::new(Vec::with_capacity(capacity)));
+        for j in 0..upto_index {
+            let prev = archive.by_index(j).map_err(|e| ConversionError {
+                kind: ConversionErrorKind::CorruptInput,
+                message: format!("Corrupt zip entry: {}", e),
+            })?;
+            let prev_name = prev.name().to_string();
+            w.raw_copy_file(prev).map_err(|e| ConversionError {
+                kind: ConversionErrorKind::Internal,
+                message: format!("Failed to raw-copy entry '{}': {}", prev_name, e),
+            })?;
+        }
+        *writer = Some(w);
+    }
+    Ok(writer.as_mut().expect("writer initialized"))
+}
+
 pub fn adapt_docx_with_resolver_and_metadata<'a>(
     docx_bytes: &'a [u8],
     resolver: &crate::font::FontResolver,
@@ -89,10 +113,8 @@ pub fn adapt_docx_with_resolver_and_metadata<'a>(
     #[cfg(not(feature = "metadata"))]
     let _ = metadata;
 
-    let mut out_buf = Cursor::new(Vec::with_capacity(docx_bytes.len()));
-    let mut writer = ZipWriter::new(&mut out_buf);
+    let mut writer: Option<ZipWriter<Cursor<Vec<u8>>>> = None;
     let mut total_cjk_in_package = 0;
-    let mut modified_entries = 0;
 
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(|e| ConversionError {
@@ -149,21 +171,24 @@ pub fn adapt_docx_with_resolver_and_metadata<'a>(
 
             if adapted_xml != xml_content {
                 let options = SimpleFileOptions::default()
-                    .compression_method(file.compression())
+                    .compression_method(zip::CompressionMethod::Stored)
                     .unix_permissions(file.unix_mode().unwrap_or(0o644));
-                write_zip_entry(&mut writer, &name, adapted_xml.as_bytes(), options)?;
-                modified_entries += 1;
+                drop(file);
+                let w = ensure_writer(&mut writer, &mut archive, i, docx_bytes.len())?;
+                write_zip_entry(w, &name, adapted_xml.as_bytes(), options)?;
                 continue;
             }
             drop(file);
-            let fresh = archive.by_index(i).map_err(|e| ConversionError {
-                kind: ConversionErrorKind::CorruptInput,
-                message: format!("Corrupt zip entry: {}", e),
-            })?;
-            writer.raw_copy_file(fresh).map_err(|e| ConversionError {
-                kind: ConversionErrorKind::Internal,
-                message: format!("Failed to raw-copy entry '{}': {}", name, e),
-            })?;
+            if let Some(w) = writer.as_mut() {
+                let fresh = archive.by_index(i).map_err(|e| ConversionError {
+                    kind: ConversionErrorKind::CorruptInput,
+                    message: format!("Corrupt zip entry: {}", e),
+                })?;
+                w.raw_copy_file(fresh).map_err(|e| ConversionError {
+                    kind: ConversionErrorKind::Internal,
+                    message: format!("Failed to raw-copy entry '{}': {}", name, e),
+                })?;
+            }
             continue;
         }
 
@@ -180,22 +205,25 @@ pub fn adapt_docx_with_resolver_and_metadata<'a>(
                         adapt_styles_xml(&xml_content, fb, &resolver.available_fonts);
                     if adapted_styles != xml_content {
                         let options = SimpleFileOptions::default()
-                            .compression_method(file.compression())
+                            .compression_method(zip::CompressionMethod::Stored)
                             .unix_permissions(file.unix_mode().unwrap_or(0o644));
-                        write_zip_entry(&mut writer, &name, adapted_styles.as_bytes(), options)?;
-                        modified_entries += 1;
+                        drop(file);
+                        let w = ensure_writer(&mut writer, &mut archive, i, docx_bytes.len())?;
+                        write_zip_entry(w, &name, adapted_styles.as_bytes(), options)?;
                         continue;
                     }
                 }
                 drop(file);
-                let fresh = archive.by_index(i).map_err(|e| ConversionError {
-                    kind: ConversionErrorKind::CorruptInput,
-                    message: format!("Corrupt zip entry: {}", e),
-                })?;
-                writer.raw_copy_file(fresh).map_err(|e| ConversionError {
-                    kind: ConversionErrorKind::Internal,
-                    message: format!("Failed to raw-copy entry '{}': {}", name, e),
-                })?;
+                if let Some(w) = writer.as_mut() {
+                    let fresh = archive.by_index(i).map_err(|e| ConversionError {
+                        kind: ConversionErrorKind::CorruptInput,
+                        message: format!("Corrupt zip entry: {}", e),
+                    })?;
+                    w.raw_copy_file(fresh).map_err(|e| ConversionError {
+                        kind: ConversionErrorKind::Internal,
+                        message: format!("Failed to raw-copy entry '{}': {}", name, e),
+                    })?;
+                }
                 continue;
             }
         }
@@ -203,14 +231,16 @@ pub fn adapt_docx_with_resolver_and_metadata<'a>(
         #[cfg(feature = "metadata")]
         if let Some(ref new_core) = core_xml {
             if name == "docProps/core.xml" {
+                drop(file);
+                let w = ensure_writer(&mut writer, &mut archive, i, docx_bytes.len())?;
                 write_zip_entry(
-                    &mut writer,
+                    w,
                     &name,
                     new_core.as_bytes(),
-                    SimpleFileOptions::default(),
+                    SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored),
                 )?;
                 replaced_core = true;
-                modified_entries += 1;
                 continue;
             }
             if name == "[Content_Types].xml" || name == "_rels/.rels" {
@@ -220,39 +250,49 @@ pub fn adapt_docx_with_resolver_and_metadata<'a>(
                     && data.len() as u64 <= max_aux
                 {
                     let patched = crate::metadata::docx::patch_core_manifest_entry(&name, data);
-                    write_zip_entry(&mut writer, &name, &patched, SimpleFileOptions::default())?;
-                    modified_entries += 1;
+                    drop(file);
+                    let w = ensure_writer(&mut writer, &mut archive, i, docx_bytes.len())?;
+                    write_zip_entry(
+                        w,
+                        &name,
+                        &patched,
+                        SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored),
+                    )?;
                     continue;
                 }
             }
         }
 
         // Raw-copy unmodified entry without decompression or re-compression
-        writer.raw_copy_file(file).map_err(|e| ConversionError {
-            kind: ConversionErrorKind::Internal,
-            message: format!("Failed to raw-copy entry '{}': {}", name, e),
-        })?;
+        if let Some(w) = writer.as_mut() {
+            w.raw_copy_file(file).map_err(|e| ConversionError {
+                kind: ConversionErrorKind::Internal,
+                message: format!("Failed to raw-copy entry '{}': {}", name, e),
+            })?;
+        }
     }
 
     #[cfg(feature = "metadata")]
     if let Some(ref new_core) = core_xml {
         if !replaced_core {
+            let entry_count = archive.len();
+            let w = ensure_writer(&mut writer, &mut archive, entry_count, docx_bytes.len())?;
             write_zip_entry(
-                &mut writer,
+                w,
                 "docProps/core.xml",
                 new_core.as_bytes(),
-                SimpleFileOptions::default(),
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
             )?;
-            modified_entries += 1;
         }
     }
 
-    if modified_entries > 0 {
-        writer.finish().map_err(|e| ConversionError {
+    if let Some(w) = writer {
+        let cursor = w.finish().map_err(|e| ConversionError {
             kind: ConversionErrorKind::Internal,
             message: format!("Failed to finalize adapted zip archive: {}", e),
         })?;
-        Ok((Cow::Owned(out_buf.into_inner()), total_cjk_in_package))
+        Ok((Cow::Owned(cursor.into_inner()), total_cjk_in_package))
     } else {
         Ok((Cow::Borrowed(docx_bytes), total_cjk_in_package))
     }

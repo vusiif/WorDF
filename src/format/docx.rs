@@ -1,6 +1,7 @@
 //! Office Open XML (DOCX) ZIP container pre-flight validation.
 //! License: GPL-3.0-or-later
 
+use std::collections::HashSet;
 use std::io::{Cursor, Read};
 use zip::ZipArchive;
 
@@ -37,6 +38,7 @@ pub fn validate_docx_package(bytes: &[u8]) -> Result<(), ConversionError> {
     let mut has_document_xml = false;
     let mut has_rels = false;
     let mut total_uncompressed: u64 = 0;
+    let mut seen_names: HashSet<String> = HashSet::with_capacity(entry_count);
 
     for i in 0..entry_count {
         let mut file = archive.by_index(i).map_err(|e| ConversionError {
@@ -46,11 +48,23 @@ pub fn validate_docx_package(bytes: &[u8]) -> Result<(), ConversionError> {
 
         let name = file.name().to_string();
 
-        // Path traversal check
-        if name.contains("..") || name.starts_with('/') || name.starts_with('\\') {
+        // Path traversal and drive-letter check
+        if name.contains("..")
+            || name.starts_with('/')
+            || name.starts_with('\\')
+            || name.contains(':')
+        {
             return Err(ConversionError {
                 kind: ConversionErrorKind::CorruptInput,
                 message: format!("Illegal path traversal attempt in ZIP entry: '{}'", name),
+            });
+        }
+
+        // Case-insensitive (ASCII) duplicate entry check without decompressing streams
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            return Err(ConversionError {
+                kind: ConversionErrorKind::CorruptInput,
+                message: format!("Duplicate ZIP entry (case-insensitive): '{}'", name),
             });
         }
 

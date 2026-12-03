@@ -332,14 +332,111 @@ fn test_consumer_embedded_font_family_names() {
     );
 }
 
+#[cfg(not(feature = "embedded-cjk-font"))]
+static SYSTEM_FONT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(not(feature = "embedded-cjk-font"))]
+struct EnvVarGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+#[cfg(not(feature = "embedded-cjk-font"))]
+impl EnvVarGuard {
+    fn set(vars: &[(&'static str, Option<&std::ffi::OsStr>)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for &(key, val) in vars {
+            saved.push((key, std::env::var_os(key)));
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self { saved }
+    }
+}
+
+#[cfg(not(feature = "embedded-cjk-font"))]
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        for (key, prev) in self.saved.drain(..).rev() {
+            match prev {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
 #[test]
 #[cfg(not(feature = "embedded-cjk-font"))]
 fn test_consumer_no_embedded_font_cjk_fails_with_missing_font() {
+    let _lock = SYSTEM_FONT_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _env = EnvVarGuard::set(&[(
+        "WORDF_DISABLE_SYSTEM_FONT_DISCOVERY",
+        Some(std::ffi::OsStr::new("1")),
+    )]);
     let docx = make_test_docx("你好世界，无内置字体测试。");
     let options = ConversionOptions::default();
     let err = convert(&docx, &options)
         .expect_err("Conversion of CJK DOCX without embedded font must fail with MissingFont");
     assert_eq!(err.kind, ConversionErrorKind::MissingFont);
+}
+
+#[test]
+#[cfg(not(feature = "embedded-cjk-font"))]
+fn test_consumer_no_embedded_font_cjk_discovers_docxide_fonts() {
+    let _lock = SYSTEM_FONT_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let fonts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+    assert!(
+        fonts_dir.is_dir(),
+        "assets/fonts directory must exist at {}",
+        fonts_dir.display()
+    );
+    let _env = EnvVarGuard::set(&[
+        ("WORDF_DISABLE_SYSTEM_FONT_DISCOVERY", None),
+        ("DOCXIDE_FONTS", Some(fonts_dir.as_os_str())),
+    ]);
+
+    let docx = make_test_docx("你好世界，系统字体自动发现测试。");
+    let options = ConversionOptions::default();
+    let result = convert(&docx, &options)
+        .expect("CJK DOCX conversion without embedded-cjk-font should succeed via DOCXIDE_FONTS");
+    assert!(!result.pdf.is_empty(), "PDF bytes must not be empty");
+    assert!(
+        result.pdf.starts_with(b"%PDF-"),
+        "PDF must start with %PDF- header"
+    );
+    assert!(result.page_count >= 1, "Page count must be >= 1");
+    assert!(
+        result.warnings.iter().any(|w| w.code == "font.fallback"),
+        "Expected font.fallback diagnostic warning, got: {:?}",
+        result.warnings
+    );
+}
+
+#[test]
+#[cfg(not(feature = "embedded-cjk-font"))]
+fn test_consumer_no_embedded_font_ascii_succeeds_without_discovery() {
+    let _lock = SYSTEM_FONT_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _env = EnvVarGuard::set(&[(
+        "WORDF_DISABLE_SYSTEM_FONT_DISCOVERY",
+        Some(std::ffi::OsStr::new("1")),
+    )]);
+    let docx = make_test_docx("Hello World ASCII only document.");
+    let options = ConversionOptions::default();
+    let result = convert(&docx, &options)
+        .expect("Pure ASCII DOCX conversion must succeed even when system discovery is disabled");
+    assert!(!result.pdf.is_empty(), "PDF bytes must not be empty");
+    assert!(
+        result.pdf.starts_with(b"%PDF-"),
+        "PDF must start with %PDF- header"
+    );
 }
 
 #[test]
@@ -590,4 +687,73 @@ fn test_consumer_metadata_without_metadata_feature_returns_unsupported_capabilit
     let err = convert(&docx, &opts)
         .expect_err("Explicit metadata without metadata feature must return UnsupportedCapability");
     assert_eq!(err.kind, ConversionErrorKind::UnsupportedCapability);
+}
+
+#[test]
+fn test_consumer_reject_docx_drive_letter_colon_path() {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut buf);
+        let opt = SimpleFileOptions::default();
+
+        writer.start_file("[Content_Types].xml", opt).unwrap();
+        writer.write_all(b"<Types/>").unwrap();
+
+        writer.start_file("_rels/.rels", opt).unwrap();
+        writer.write_all(b"<Relationships/>").unwrap();
+
+        writer.start_file("word/document.xml", opt).unwrap();
+        writer
+            .write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#,
+            )
+            .unwrap();
+
+        writer.start_file("C:word/evil.xml", opt).unwrap();
+        writer.write_all(b"<evil/>").unwrap();
+
+        writer.finish().unwrap();
+    }
+    let docx = buf.into_inner();
+    let err = convert(&docx, &ConversionOptions::default())
+        .expect_err("DOCX containing ':' drive-letter path must be rejected");
+    assert_eq!(err.kind, ConversionErrorKind::CorruptInput);
+}
+
+#[test]
+fn test_consumer_reject_docx_case_insensitive_duplicate_entry() {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut buf);
+        let opt = SimpleFileOptions::default();
+
+        writer.start_file("[Content_Types].xml", opt).unwrap();
+        writer.write_all(b"<Types/>").unwrap();
+
+        writer.start_file("_rels/.rels", opt).unwrap();
+        writer.write_all(b"<Relationships/>").unwrap();
+
+        writer.start_file("word/document.xml", opt).unwrap();
+        writer
+            .write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>First</w:t></w:r></w:p></w:body></w:document>"#,
+            )
+            .unwrap();
+
+        writer.start_file("word/DOCUMENT.xml", opt).unwrap();
+        writer
+            .write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Second</w:t></w:r></w:p></w:body></w:document>"#,
+            )
+            .unwrap();
+
+        writer.finish().unwrap();
+    }
+    let docx = buf.into_inner();
+    let err = convert(&docx, &ConversionOptions::default())
+        .expect_err("DOCX with ASCII case-insensitive duplicate entry must be rejected");
+    assert_eq!(err.kind, ConversionErrorKind::CorruptInput);
 }

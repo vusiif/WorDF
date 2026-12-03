@@ -5,6 +5,7 @@ pub mod chain;
 pub mod cmap;
 pub mod family;
 pub mod resolver;
+pub mod system;
 
 use std::ops::Deref;
 #[cfg(feature = "embedded-cjk-font")]
@@ -14,6 +15,7 @@ pub use chain::{FallbackFontItem, FontFallbackChain};
 pub use cmap::{FontCmap, Format12Group, Format4Subtable};
 pub use family::extract_font_family_names;
 pub use resolver::FontResolver;
+pub use system::discover_system_cjk_fallback;
 
 /// Built-in fallback font primary family name.
 pub const EMBEDDED_CJK_FONT_NAME: &str = "LXGW WenKai Lite";
