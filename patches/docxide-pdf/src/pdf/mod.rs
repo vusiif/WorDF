@@ -1,3 +1,5 @@
+// Modified by WorDF: validated page filter ordering/uniqueness and cleared dangling link structure tags on filtered exports.
+
 mod assembly;
 mod bidi;
 mod chart_legend;
@@ -5515,6 +5517,11 @@ pub fn render_with_page_filter(
         if filter.is_empty() {
             return Err(Error::Pdf("empty page filter requested".to_string()));
         }
+        if filter.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::Pdf(
+                "page filter indices out of range or duplicated".to_string(),
+            ));
+        }
         for &idx in filter {
             if idx >= total_pages {
                 return Err(Error::Pdf(format!(
@@ -5581,7 +5588,11 @@ pub fn render_with_page_filter(
         for &idx in filter {
             v_valign.push(valign_offsets[idx]);
             v_hf.push(all_hf_contents[idx].take());
-            v_links.push(links_map.remove(&idx).unwrap_or_default());
+            let mut page_links = links_map.remove(&idx).unwrap_or_default();
+            for link in &mut page_links {
+                link.node = None;
+            }
+            v_links.push(page_links);
             v_anchors.push(anchors_map.remove(&idx).unwrap_or_default());
             v_alpha.push(alpha_map.remove(&idx).unwrap_or_default());
             v_gradient.push(gradient_map.remove(&idx).unwrap_or_default());

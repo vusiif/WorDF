@@ -852,3 +852,96 @@ fn test_consumer_reject_docx_duplicate_entry_names() {
         );
     }
 }
+
+/// Build a DOCX around `body`, plus extra parts given as (relationship type, target, content).
+fn make_docx_with_related_parts(body: &str, parts: &[(&str, &str, &str)]) -> Vec<u8> {
+    let mut rels = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+    );
+    for (i, (rel_type, target, _)) in parts.iter().enumerate() {
+        rels.push_str(&format!(
+            r#"<Relationship Id="rId{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{}" Target="{}"/>"#,
+            i + 1,
+            rel_type,
+            target
+        ));
+    }
+    rels.push_str("</Relationships>");
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><w:body><w:p><w:r><w:t>Before</w:t></w:r></w:p>{body}<w:p><w:r><w:t>After</w:t></w:r></w:p></w:body></w:document>"#
+    );
+
+    let mut entries = vec![
+        (
+            "[Content_Types].xml".to_string(),
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="html" ContentType="text/html"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels".to_string(),
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        ("word/document.xml".to_string(), document.as_str()),
+        ("word/_rels/document.xml.rels".to_string(), rels.as_str()),
+    ];
+    for (_, target, content) in parts {
+        // Absolute targets name the part from the package root.
+        let name = match target.strip_prefix('/') {
+            Some(absolute) => absolute.to_string(),
+            None => format!("word/{target}"),
+        };
+        entries.push((name, content));
+    }
+
+    let mut buf = Cursor::new(Vec::new());
+    let mut writer = ZipWriter::new(&mut buf);
+    for (name, content) in entries {
+        writer
+            .start_file(name, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(content.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap();
+    buf.into_inner()
+}
+
+#[test]
+fn test_consumer_huge_chart_point_index_is_bounded() {
+    // The point index sizes an allocation, so an absurd one used to crash the process.
+    let chart = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:pt idx="0"><c:v>3</c:v></c:pt><c:pt idx="{}"><c:v>5</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#,
+        usize::MAX - 1
+    );
+    let docx = make_docx_with_related_parts(
+        r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="3600000" cy="1800000"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rId1"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+        &[("chart", "charts/chart1.xml", &chart)],
+    );
+    let output = convert(&docx, &ConversionOptions::default())
+        .expect("chart with an absurd point index must still convert");
+    assert!(output.pdf.starts_with(b"%PDF-"));
+}
+
+#[test]
+fn test_consumer_huge_html_colspan_is_bounded() {
+    let html = format!(
+        r#"<html><body><table><tr><td>A</td><td colspan="{}">B</td></tr></table></body></html>"#,
+        usize::MAX - 1
+    );
+    let docx = make_docx_with_related_parts(
+        r#"<w:altChunk r:id="rId1"/>"#,
+        &[("aFChunk", "/word/chunk.html", &html)],
+    );
+    let output = convert(&docx, &ConversionOptions::default())
+        .expect("HTML table with an absurd colspan must still convert");
+    assert!(output.pdf.starts_with(b"%PDF-"));
+}
+
+#[test]
+fn test_consumer_huge_table_grid_span_is_bounded() {
+    let docx = make_docx_with_related_parts(
+        r#"<w:tbl><w:tr><w:trPr><w:gridBefore w:val="65535"/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="65535"/></w:tcPr><w:p><w:r><w:t>Safe</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        &[],
+    );
+    let output = convert(&docx, &ConversionOptions::default())
+        .expect("table with an absurd gridSpan must still convert");
+    assert!(output.pdf.starts_with(b"%PDF-"));
+}

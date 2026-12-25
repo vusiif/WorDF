@@ -1,3 +1,5 @@
+// Modified by WorDF: bounded ZIP part decompression sizes and expanded East Asian CJK ranges.
+
 mod alt_chunk;
 pub(crate) mod arabic;
 mod charts;
@@ -288,6 +290,12 @@ pub(crate) fn is_east_asian_char(ch: char) -> bool {
         | 0x20000..=0x2A6DF // CJK Unified Ideographs Extension B
         | 0x2A700..=0x2B73F // CJK Unified Ideographs Extension C
         | 0x2B740..=0x2B81F // CJK Unified Ideographs Extension D
+        | 0x2B820..=0x2CEAF // CJK Unified Ideographs Extension E
+        | 0x2CEB0..=0x2EBEF // CJK Unified Ideographs Extension F
+        | 0x2EBF0..=0x2EE5F // CJK Unified Ideographs Extension I
+        | 0x2F800..=0x2FA1F // CJK Compatibility Ideographs Supplement
+        | 0x30000..=0x3134F // CJK Unified Ideographs Extension G
+        | 0x31350..=0x323AF // CJK Unified Ideographs Extension H
     )
 }
 
@@ -865,12 +873,36 @@ pub(super) fn collect_block_nodes<'a>(
     nodes
 }
 
+const MAX_MAIN_XML_BYTES: usize = 16 * 1024 * 1024;
+const MAX_AUX_XML_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BINARY_PART_BYTES: usize = 20 * 1024 * 1024;
+
+fn read_bounded<R: Read>(reader: R, limit: usize, part_name: &str) -> Result<Vec<u8>, Error> {
+    let mut buf = Vec::new();
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > limit {
+        return Err(Error::InvalidDocx(format!(
+            "DOCX part '{part_name}' exceeds maximum allowed uncompressed size of {limit} bytes"
+        )));
+    }
+    Ok(buf)
+}
+
 pub(super) fn read_zip_text<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
 ) -> Option<String> {
-    let mut content = String::new();
-    zip.by_name(name).ok()?.read_to_string(&mut content).ok()?;
+    let entry = zip.by_name(name).ok()?;
+    let bytes = match read_bounded(entry, MAX_AUX_XML_BYTES, name) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("{e}");
+            return None;
+        }
+    };
+    let content = String::from_utf8(bytes).ok()?;
     Some(strict_to_transitional(content))
 }
 
@@ -896,9 +928,14 @@ pub(super) fn read_zip_bytes<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
 ) -> Option<Vec<u8>> {
-    let mut data = Vec::new();
-    zip.by_name(name).ok()?.read_to_end(&mut data).ok()?;
-    Some(data)
+    let entry = zip.by_name(name).ok()?;
+    match read_bounded(entry, MAX_BINARY_PART_BYTES, name) {
+        Ok(data) => Some(data),
+        Err(e) => {
+            log::warn!("{e}");
+            None
+        }
+    }
 }
 
 /// Zip path of a relationship target: absolute (`/word/media/x.png`) as is,
@@ -1033,10 +1070,14 @@ fn parse_zip<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Do
     let mut comments = comments::parse_comments(zip);
     let (title, author, subject, keywords) = parse_core_props(zip);
 
-    let mut xml_content = String::new();
-    zip.by_name("word/document.xml")
-        .map_err(|_| Error::InvalidDocx("missing word/document.xml (is this a DOCX file?)".into()))?
-        .read_to_string(&mut xml_content)?;
+    let raw_xml = {
+        let entry = zip.by_name("word/document.xml").map_err(|_| {
+            Error::InvalidDocx("missing word/document.xml (is this a DOCX file?)".into())
+        })?;
+        read_bounded(entry, MAX_MAIN_XML_BYTES, "word/document.xml")?
+    };
+    let xml_content = String::from_utf8(raw_xml)
+        .map_err(|_| Error::InvalidDocx("word/document.xml is not valid UTF-8".into()))?;
     let xml_content = strict_to_transitional(xml_content);
 
     let xml = roxmltree::Document::parse(&xml_content)?;

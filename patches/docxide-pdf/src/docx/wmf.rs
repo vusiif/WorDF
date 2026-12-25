@@ -1,3 +1,5 @@
+// Modified by WorDF: clamped WMF multi-DIB blit resize dimensions to canvas bounds.
+
 //! Minimal WMF (Windows Metafile) handling.
 //!
 //! Word frequently embeds bitmap content as an OLE "StaticMetafile" — a WMF
@@ -215,8 +217,8 @@ fn composite_blits(blits: &[DibBlit]) -> Option<Vec<u8>> {
         image::RgbaImage::from_pixel(canvas_w, canvas_h, image::Rgba([255, 255, 255, 255]));
 
     for (img, b) in &decoded {
-        let dw = ((b.w as f32 * scale).round() as u32).max(1);
-        let dh = ((b.h as f32 * scale).round() as u32).max(1);
+        let dw = ((b.w as f32 * scale).round() as u32).clamp(1, canvas_w.max(1));
+        let dh = ((b.h as f32 * scale).round() as u32).clamp(1, canvas_h.max(1));
         let resized = image::imageops::resize(img, dw, dh, image::imageops::FilterType::Triangle);
         let px = ((b.x - min_x) as f32 * scale).round() as i64;
         let py = ((b.y - min_y) as f32 * scale).round() as i64;
