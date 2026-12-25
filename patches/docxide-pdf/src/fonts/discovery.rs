@@ -1,6 +1,9 @@
+// Modified by WorDF: added in-memory fallback font registry, OsStr path splitting for DOCXIDE_FONTS, and direct font file scanning.
+
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 use std::{env, fs};
 
@@ -19,12 +22,76 @@ static MAC_ONLY_FAMILIES: OnceLock<HashSet<String>> = OnceLock::new();
 type DefaultEmbeddedFontRecord = (Vec<String>, &'static [u8]);
 static DEFAULT_EMBEDDED_FONT: OnceLock<DefaultEmbeddedFontRecord> = OnceLock::new();
 
+type ExtraEmbeddedFontRecord = (Vec<String>, Arc<Vec<u8>>);
+static EXTRA_EMBEDDED_FONTS: OnceLock<RwLock<Vec<ExtraEmbeddedFontRecord>>> = OnceLock::new();
+
+fn extra_embedded_fonts() -> &'static RwLock<Vec<ExtraEmbeddedFontRecord>> {
+    EXTRA_EMBEDDED_FONTS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
 pub fn register_default_embedded_font(names: Vec<String>, data: &'static [u8]) {
     let _ = DEFAULT_EMBEDDED_FONT.set((names, data));
 }
 
 pub(super) fn get_default_embedded_font() -> Option<&'static (Vec<String>, &'static [u8])> {
     DEFAULT_EMBEDDED_FONT.get()
+}
+
+pub fn register_fallback_font_bytes(names: Vec<String>, bytes: Vec<u8>) {
+    if names.is_empty() || bytes.is_empty() {
+        return;
+    }
+    let first_norm = names[0].trim().to_lowercase();
+    if first_norm.is_empty() {
+        return;
+    }
+    let byte_len = bytes.len();
+    let store = extra_embedded_fonts();
+    if let Ok(guard) = store.read()
+        && guard.iter().any(|(existing_names, existing_bytes)| {
+            existing_bytes.len() == byte_len
+                && existing_names
+                    .first()
+                    .is_some_and(|n| n.trim().to_lowercase() == first_norm)
+        })
+    {
+        return;
+    }
+    if let Ok(mut guard) = store.write() {
+        if guard.iter().any(|(existing_names, existing_bytes)| {
+            existing_bytes.len() == byte_len
+                && existing_names
+                    .first()
+                    .is_some_and(|n| n.trim().to_lowercase() == first_norm)
+        }) {
+            return;
+        }
+        guard.push((names, Arc::new(bytes)));
+    }
+}
+
+pub(super) fn find_extra_embedded_font(name: &str) -> Option<Arc<Vec<u8>>> {
+    let target = name.trim().to_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    let guard = extra_embedded_fonts().read().ok()?;
+    guard.iter().find_map(|(names, data)| {
+        names
+            .iter()
+            .any(|n| n.trim().to_lowercase() == target)
+            .then(|| Arc::clone(data))
+    })
+}
+
+pub(super) fn extra_embedded_font_primary_names() -> Vec<String> {
+    let Ok(guard) = extra_embedded_fonts().read() else {
+        return Vec::new();
+    };
+    guard
+        .iter()
+        .filter_map(|(names, _)| names.first().cloned())
+        .collect()
 }
 
 /// Return all localized family names for a font face (deduplicated by lowercase),
@@ -122,9 +189,8 @@ fn font_directories() -> Vec<PathBuf> {
     // DOCXIDE_FONTS pushed last = HIGHEST priority. A directory supplied explicitly
     // pins the font build regardless of what the host has installed (#105); the
     // system directories still fill in the families and styles it lacks.
-    if let Ok(val) = env::var("DOCXIDE_FONTS") {
-        let sep = if cfg!(windows) { ';' } else { ':' };
-        dirs.extend(custom_font_dirs(&val, sep));
+    if let Some(val) = env::var_os("DOCXIDE_FONTS") {
+        dirs.extend(custom_font_dirs(&val));
     }
 
     dirs
@@ -132,12 +198,12 @@ fn font_directories() -> Vec<PathBuf> {
 
 /// `DOCXIDE_FONTS` entries in stack order: the first directory listed is pushed
 /// last, so the scan pops it first and it wins over the ones after it (like PATH).
-fn custom_font_dirs(val: &str, sep: char) -> Vec<PathBuf> {
-    val.rsplit(sep)
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(PathBuf::from)
-        .collect()
+fn custom_font_dirs(val: &OsStr) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = env::split_paths(val)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    paths.reverse();
+    paths
 }
 
 #[cfg(test)]
@@ -146,7 +212,8 @@ mod tests {
 
     #[test]
     fn first_listed_custom_dir_is_popped_first() {
-        let dirs = custom_font_dirs(" a : :b:c ", ':');
+        let joined = env::join_paths(["a", "", "b", "c"]).unwrap();
+        let dirs = custom_font_dirs(&joined);
         assert_eq!(dirs, [PathBuf::from("c"), "b".into(), "a".into()]);
     }
 }
@@ -159,6 +226,51 @@ fn font_ext(path: &Path) -> Option<String> {
 
 fn is_font_file(path: &Path) -> bool {
     matches!(font_ext(path).as_deref(), Some("ttf" | "otf" | "ttc"))
+}
+
+fn scan_single_font_file(
+    file_path: &Path,
+    index: &mut FontLookup,
+    mac_roman_index: &mut FontLookup,
+    off_weight_index: &mut FontLookup,
+    new_cache: &mut FontCache,
+) {
+    let Ok(file) = fs::File::open(file_path) else {
+        return;
+    };
+    let Ok(data) = (unsafe { Mmap::map(&file) }) else {
+        return;
+    };
+    let face_count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
+    let mut faces = Vec::new();
+    for face_idx in 0..face_count {
+        if let Some((families, bold, italic, mac_roman_only, off_weight)) =
+            read_font_style(&data, face_idx)
+        {
+            for family in families {
+                let tier = if off_weight {
+                    &mut *off_weight_index
+                } else if mac_roman_only {
+                    &mut *mac_roman_index
+                } else {
+                    &mut *index
+                };
+                tier.entry((family.to_lowercase(), bold, italic))
+                    .or_insert((file_path.to_path_buf(), face_idx));
+                faces.push(CachedFace {
+                    family,
+                    bold,
+                    italic,
+                    face_index: face_idx,
+                    mac_roman_only,
+                    off_weight,
+                });
+            }
+        }
+    }
+    new_cache
+        .files
+        .insert(file_path.to_path_buf(), CachedFile { faces });
 }
 
 fn scan_font_dirs() -> FontLookup {
@@ -187,6 +299,20 @@ fn scan_font_dirs() -> FontLookup {
     let mut stack: Vec<PathBuf> = dirs;
     while let Some(dir) = stack.pop() {
         if !visited_dirs.insert(dir.clone()) {
+            continue;
+        }
+
+        if dir.is_file() {
+            if is_font_file(&dir) {
+                files_scanned += 1;
+                scan_single_font_file(
+                    &dir,
+                    &mut index,
+                    &mut mac_roman_index,
+                    &mut off_weight_index,
+                    &mut new_cache,
+                );
+            }
             continue;
         }
 
@@ -243,40 +369,13 @@ fn scan_font_dirs() -> FontLookup {
         new_cache.dir_mtimes.insert(dir, current_mtime);
         for file_path in font_files {
             files_scanned += 1;
-            let Ok(file) = fs::File::open(&file_path) else {
-                continue;
-            };
-            let Ok(data) = (unsafe { Mmap::map(&file) }) else {
-                continue;
-            };
-            let face_count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
-            let mut faces = Vec::new();
-            for face_idx in 0..face_count {
-                if let Some((families, bold, italic, mac_roman_only, off_weight)) =
-                    read_font_style(&data, face_idx)
-                {
-                    for family in families {
-                        let tier = if off_weight {
-                            &mut off_weight_index
-                        } else if mac_roman_only {
-                            &mut mac_roman_index
-                        } else {
-                            &mut index
-                        };
-                        tier.entry((family.to_lowercase(), bold, italic))
-                            .or_insert((file_path.clone(), face_idx));
-                        faces.push(CachedFace {
-                            family,
-                            bold,
-                            italic,
-                            face_index: face_idx,
-                            mac_roman_only,
-                            off_weight,
-                        });
-                    }
-                }
-            }
-            new_cache.files.insert(file_path, CachedFile { faces });
+            scan_single_font_file(
+                &file_path,
+                &mut index,
+                &mut mac_roman_index,
+                &mut off_weight_index,
+                &mut new_cache,
+            );
         }
     }
 

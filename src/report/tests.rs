@@ -71,3 +71,52 @@ fn test_format_batch_report_json() {
     assert!(json.contains(r#""status": "succeeded""#));
     assert!(json.contains(r#""error": "CorruptInput: Invalid FIB""#));
 }
+
+#[test]
+fn test_report_non_finite_floats_sanitized() {
+    let rep = ReportData {
+        tool_name: "wordf",
+        tool_version: env!("CARGO_PKG_VERSION"),
+        input_format: "docx",
+        input_bytes: 128,
+        backend_name: "docxide-pdf",
+        backend_version: "0.19.0",
+        conversion_status: "success",
+        delivery_status: "committed",
+        pdf_bytes: 256,
+        pdf_page_count: 1,
+        warnings: &[],
+        conversion_ms: f64::NAN,
+        pre_report_ms: f64::INFINITY,
+        font_policy: "system-offline",
+        fallback_used: false,
+    };
+    let json = format_schema_v1_json(&rep);
+    assert!(!json.contains("NaN"));
+    assert!(!json.contains("inf"));
+    assert!(json.contains(r#""conversion_ms": 0.0"#));
+    assert!(json.contains(r#""pre_report_ms": 0.0"#));
+
+    let items = vec![BatchItemReport {
+        input_path: "a.docx".to_string(),
+        output_path: "a.pdf".to_string(),
+        status: "succeeded".to_string(),
+        page_count: 1,
+        elapsed_ms: f64::NEG_INFINITY,
+        error: None,
+    }];
+    let batch = BatchReportData {
+        tool_name: "wordf",
+        tool_version: env!("CARGO_PKG_VERSION"),
+        total: 1,
+        succeeded: 1,
+        failed: 0,
+        skipped: 0,
+        elapsed_ms: f64::NAN,
+        items: &items,
+    };
+    let batch_json = format_batch_report_json(&batch);
+    assert!(!batch_json.contains("NaN"));
+    assert!(!batch_json.contains("inf"));
+    assert!(batch_json.contains(r#""elapsed_ms": 0.0"#));
+}

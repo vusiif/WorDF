@@ -1,3 +1,5 @@
+// Modified by WorDF: bounded chart point index allocation to prevent OOM on crafted DOCX charts.
+
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 
@@ -34,6 +36,8 @@ fn extract_line_color(sp_pr: roxmltree::Node) -> Option<[u8; 3]> {
     extract_srgb_fill(ln)
 }
 
+const MAX_CHART_POINTS: usize = 10_000;
+
 fn collect_indexed_pts<T: Clone>(
     cache_node: roxmltree::Node,
     default: T,
@@ -42,6 +46,9 @@ fn collect_indexed_pts<T: Clone>(
     let mut pts: Vec<(usize, T)> = chart_children(cache_node, "pt")
         .filter_map(|pt| {
             let idx = pt.attribute("idx")?.parse::<usize>().ok()?;
+            if idx >= MAX_CHART_POINTS {
+                return None;
+            }
             let v = extract(pt)?;
             Some((idx, v))
         })

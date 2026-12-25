@@ -94,23 +94,18 @@ impl Default for ConversionOptions {
 
 impl ConversionOptions {
     /// Returns the unified `FontResolver` configured from these options.
+    ///
+    /// Built-in embedded font decompression is deferred lazily until CJK glyph
+    /// resolution is actually needed, avoiding overhead for pure-ASCII or custom-font documents.
     pub fn font_resolver(&self) -> font::FontResolver {
-        let embedded_bytes = font::embedded_cjk_font_bytes();
+        let has_embedded = font::has_embedded_cjk_font();
         let fallback_name = self.fallback_font_name.clone().or_else(|| {
-            if !embedded_bytes.is_empty() {
+            if has_embedded {
                 Some(font::EMBEDDED_CJK_FONT_NAME.to_string())
             } else {
                 None
             }
         });
-        let fallback_bytes: Option<std::borrow::Cow<'static, [u8]>> = match self
-            .fallback_font_bytes
-            .as_ref()
-        {
-            Some(b) => Some(std::borrow::Cow::Owned(b.clone())),
-            None if !embedded_bytes.is_empty() => Some(std::borrow::Cow::Borrowed(embedded_bytes)),
-            None => None,
-        };
 
         let mut available = self.available_font_names.clone();
         for name in font::embedded_cjk_font_names() {
@@ -126,12 +121,19 @@ impl ConversionOptions {
             }
         }
 
-        font::FontResolver::from_cow(
-            self.fallback_chain.clone().unwrap_or_default(),
-            available,
-            fallback_name,
-            fallback_bytes,
-        )
+        let chain = self.fallback_chain.clone().unwrap_or_default();
+        match self.fallback_font_bytes.as_ref() {
+            Some(b) => font::FontResolver::from_cow(
+                chain,
+                available,
+                fallback_name,
+                Some(std::borrow::Cow::Owned(b.clone())),
+            ),
+            None if has_embedded => {
+                font::FontResolver::with_lazy_embedded(chain, available, fallback_name)
+            }
+            None => font::FontResolver::from_cow(chain, available, fallback_name, None),
+        }
     }
 }
 
@@ -217,9 +219,14 @@ impl Error for ConversionError {}
 ///
 /// Guarantees:
 /// 1. Pure in-memory invocation on input slice snapshot.
-/// 2. No side effects: does not exit process, does not write stdout/stderr.
+/// 2. Does not exit process and does not write stdout/stderr.
 /// 3. No background lingering tasks or threads.
 /// 4. Page count is validated >= 1; fails on 0 pages.
+///
+/// Font caching note: Font resolution may read system font directories and maintain an
+/// on-disk font cache (see README), and decompressed embedded font bytes, parsed CMaps,
+/// and registered fallback fonts are cached in process-global synchronization primitives
+/// across calls.
 pub fn convert(
     input: &[u8],
     options: &ConversionOptions,

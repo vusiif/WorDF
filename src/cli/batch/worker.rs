@@ -68,6 +68,27 @@ pub fn execute_batch_item(
         );
     }
 
+    let sidecar = crate::cli::resume::sidecar_path(&out_pdf);
+    if let Ok(m) = fs::symlink_metadata(&sidecar) {
+        if m.is_symlink() {
+            return failed_item(
+                in_path,
+                &out_pdf,
+                format!("Refusing to use symlink {:?} for resume sidecar.", sidecar),
+            );
+        }
+        if m.is_dir() {
+            return failed_item(
+                in_path,
+                &out_pdf,
+                format!(
+                    "Resume sidecar path {:?} is an existing directory, not a file.",
+                    sidecar
+                ),
+            );
+        }
+    }
+
     if !config.resume && !config.overwrite && out_pdf.exists() {
         return BatchTaskResult::Skipped {
             item: BatchItemReport {
@@ -81,20 +102,43 @@ pub fn execute_batch_item(
         };
     }
 
+    let managed_pdf = out_pdf.exists() && crate::cli::resume::is_wor_df_managed_pdf(&out_pdf);
+    if config.resume && !config.overwrite && out_pdf.exists() && !managed_pdf {
+        return failed_item(
+            in_path,
+            &out_pdf,
+            format!(
+                "Destination file {:?} already exists without a WorDF fingerprint sidecar and --overwrite was not specified.",
+                out_pdf
+            ),
+        );
+    }
+
     let in_bytes = match TaskExecutor::read_bounded_file(in_path) {
         Ok(b) => b,
         Err(err) => {
-            eprintln!("Error converting {:?}: {}", in_path, err);
             return failed_item(in_path, &out_pdf, err.to_string());
         }
     };
 
+    // Decrypt once upfront and reuse the post-decryption bytes for both resume checking
+    // and conversion (eliminating redundant decryption and false extension_mismatch).
+    let decrypted_holder =
+        match wordf::crypto::decrypt_office_document(&in_bytes, config.options.password.as_deref())
+        {
+            Ok(holder) => holder,
+            Err(err) => {
+                return failed_item(in_path, &out_pdf, format!("Conversion error: {}", err));
+            }
+        };
+    let effective_bytes = decrypted_holder.as_deref().unwrap_or(&in_bytes);
+    let input_ext = crate::cli::resume::normalized_input_ext(in_path);
+
     if config.resume
         && out_pdf.exists()
-        && wordf::crypto::decrypt_office_document(&in_bytes, config.options.password.as_deref())
-            .is_ok()
         && crate::cli::resume::check_resume_match(
-            &in_bytes,
+            effective_bytes,
+            input_ext.as_deref(),
             &out_pdf,
             &config.options,
             config.strict,
@@ -112,22 +156,24 @@ pub fn execute_batch_item(
         };
     }
 
+    let allow_pdf_overwrite = config.overwrite || (config.resume && managed_pdf);
     let task_cfg = TaskFileConfig {
         input_path: in_path,
         output_pdf_path: &out_pdf,
         options: &config.options,
         strict: config.strict,
-        overwrite: config.overwrite || config.resume,
+        overwrite: allow_pdf_overwrite,
     };
 
-    match TaskExecutor::execute_bytes_to_file(&in_bytes, &task_cfg) {
+    match TaskExecutor::execute_effective_bytes_to_file(effective_bytes, &task_cfg) {
         Ok(res) => {
             let fp = crate::cli::resume::compute_conversion_fingerprint(
-                &in_bytes,
+                effective_bytes,
+                input_ext.as_deref(),
                 &config.options,
                 config.strict,
             );
-            let _ = crate::cli::resume::write_resume_fingerprint(&out_pdf, &fp);
+            let _ = crate::cli::resume::write_resume_fingerprint(&out_pdf, &fp, &res.output.pdf);
             BatchTaskResult::Succeeded {
                 item: BatchItemReport {
                     input_path: in_path.to_string_lossy().to_string(),

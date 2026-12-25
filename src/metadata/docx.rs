@@ -2,36 +2,102 @@
 //! License: GPL-3.0-or-later
 
 use std::io::{Cursor, Read, Write};
+
+use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::{Reader, Writer};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 use super::DocumentMetadata;
 use crate::{ConversionError, ConversionErrorKind};
 
-fn extract_tag_value(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{}", tag);
-    let start_idx = xml.find(&open)?;
-    let tag_tail = &xml[start_idx + open.len()..];
-    let gt_rel = tag_tail.find('>')?;
-    if gt_rel > 0 && tag_tail.as_bytes()[gt_rel - 1] == b'/' {
-        return None;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoreField {
+    Title,
+    Author,
+    Subject,
+    Keywords,
+}
+
+fn match_core_field(local_name: &[u8]) -> Option<CoreField> {
+    match local_name {
+        b"title" => Some(CoreField::Title),
+        b"creator" => Some(CoreField::Author),
+        b"subject" => Some(CoreField::Subject),
+        b"keywords" => Some(CoreField::Keywords),
+        _ => None,
     }
-    let content_start = start_idx + open.len() + gt_rel + 1;
-    let close = format!("</{}", tag);
-    let end_idx = content_start + xml[content_start..].find(&close)?;
-    let raw = xml[content_start..end_idx].trim();
-    if raw.is_empty() {
-        return None;
+}
+
+/// Extract core metadata fields from `docProps/core.xml` content using `quick-xml`.
+/// Ignores XML comments, CDATA, and self-closing tags; matches exact local names.
+pub fn extract_core_metadata_from_xml(core_xml: &str) -> DocumentMetadata {
+    let mut reader = Reader::from_str(core_xml);
+    reader.config_mut().check_end_names = false;
+
+    let mut meta = DocumentMetadata::default();
+    let mut active_field: Option<(CoreField, usize)> = None;
+    let mut buf = String::new();
+    let mut depth: usize = 0;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                if active_field.is_none() {
+                    if let Some(field) = match_core_field(e.local_name().as_ref()) {
+                        active_field = Some((field, depth));
+                        buf.clear();
+                    }
+                }
+            }
+            Ok(Event::End(_)) => {
+                if let Some((field, field_depth)) = active_field {
+                    if depth == field_depth {
+                        let trimmed = buf.trim();
+                        if !trimmed.is_empty() {
+                            let val = trimmed.to_string();
+                            match field {
+                                CoreField::Title if meta.title.is_none() => meta.title = Some(val),
+                                CoreField::Author if meta.author.is_none() => {
+                                    meta.author = Some(val)
+                                }
+                                CoreField::Subject if meta.subject.is_none() => {
+                                    meta.subject = Some(val)
+                                }
+                                CoreField::Keywords if meta.keywords.is_none() => {
+                                    meta.keywords = Some(val)
+                                }
+                                _ => {}
+                            }
+                        }
+                        active_field = None;
+                        buf.clear();
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Text(e)) if active_field.is_some() => {
+                if let Ok(decoded) = e.xml10_content() {
+                    buf.push_str(&decoded);
+                }
+            }
+            Ok(Event::GeneralRef(e)) if active_field.is_some() => {
+                if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    buf.push(ch);
+                } else if let Ok(name) = e.decode() {
+                    if let Some(resolved) = quick_xml::escape::resolve_predefined_entity(&name) {
+                        buf.push_str(resolved);
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
     }
-    let unescaped = quick_xml::escape::unescape(raw)
-        .map(|cow| cow.into_owned())
-        .unwrap_or_else(|_| raw.to_string());
-    let trimmed = unescaped.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+
+    meta
 }
 
 /// Extract metadata from DOCX docProps/core.xml.
@@ -45,7 +111,13 @@ pub fn extract_docx_metadata(bytes: &[u8]) -> DocumentMetadata {
     let mut core_xml = String::new();
     if let Ok(mut file) = zip.by_name("docProps/core.xml") {
         let max_aux = crate::format::docx::MAX_DOCX_AUX_XML_BYTES;
-        let _ = (&mut file).take(max_aux + 1).read_to_string(&mut core_xml);
+        if (&mut file)
+            .take(max_aux + 1)
+            .read_to_string(&mut core_xml)
+            .is_err()
+        {
+            return DocumentMetadata::default();
+        }
         if core_xml.len() as u64 > max_aux {
             return DocumentMetadata::default();
         }
@@ -55,12 +127,7 @@ pub fn extract_docx_metadata(bytes: &[u8]) -> DocumentMetadata {
         return DocumentMetadata::default();
     }
 
-    DocumentMetadata {
-        title: extract_tag_value(&core_xml, "dc:title"),
-        author: extract_tag_value(&core_xml, "dc:creator"),
-        subject: extract_tag_value(&core_xml, "dc:subject"),
-        keywords: extract_tag_value(&core_xml, "cp:keywords"),
-    }
+    extract_core_metadata_from_xml(&core_xml)
 }
 
 fn escape_xml(s: &str) -> String {
@@ -71,8 +138,7 @@ fn escape_xml(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Build standard OOXML docProps/core.xml content.
-pub fn build_core_properties_xml(metadata: &DocumentMetadata) -> String {
+fn build_fresh_core_properties_xml(metadata: &DocumentMetadata) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
     out.push_str("<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" \
         xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
@@ -97,32 +163,347 @@ pub fn build_core_properties_xml(metadata: &DocumentMetadata) -> String {
     out
 }
 
+fn write_simple_element(
+    writer: &mut Writer<Vec<u8>>,
+    tag_name: &str,
+    value: &str,
+) -> std::io::Result<()> {
+    writer.write_event(Event::Start(BytesStart::new(tag_name)))?;
+    writer.write_event(Event::Text(BytesText::new(value)))?;
+    writer.write_event(Event::End(BytesEnd::new(tag_name)))?;
+    Ok(())
+}
+
+fn ensure_core_namespaces(root: &mut BytesStart<'_>, metadata: &DocumentMetadata) {
+    let needs_dc =
+        metadata.title.is_some() || metadata.author.is_some() || metadata.subject.is_some();
+    let needs_cp = metadata.keywords.is_some();
+
+    let mut has_dc = false;
+    let mut has_cp = false;
+    for attr in root.attributes().flatten() {
+        if attr.key.as_ref() == b"xmlns:dc" {
+            has_dc = true;
+        } else if attr.key.as_ref() == b"xmlns:cp" {
+            has_cp = true;
+        }
+    }
+
+    if needs_dc && !has_dc {
+        root.push_attribute(("xmlns:dc", "http://purl.org/dc/elements/1.1/"));
+    }
+    if needs_cp && !has_cp {
+        root.push_attribute((
+            "xmlns:cp",
+            "http://schemas.openxmlformats.org/package/2006/metadata/core-properties",
+        ));
+    }
+}
+
+fn write_missing_overrides(
+    writer: &mut Writer<Vec<u8>>,
+    metadata: &DocumentMetadata,
+    wrote_title: bool,
+    wrote_author: bool,
+    wrote_subject: bool,
+    wrote_keywords: bool,
+) -> std::io::Result<()> {
+    if !wrote_title {
+        if let Some(ref t) = metadata.title {
+            write_simple_element(writer, "dc:title", t)?;
+        }
+    }
+    if !wrote_author {
+        if let Some(ref a) = metadata.author {
+            write_simple_element(writer, "dc:creator", a)?;
+        }
+    }
+    if !wrote_subject {
+        if let Some(ref s) = metadata.subject {
+            write_simple_element(writer, "dc:subject", s)?;
+        }
+    }
+    if !wrote_keywords {
+        if let Some(ref k) = metadata.keywords {
+            write_simple_element(writer, "cp:keywords", k)?;
+        }
+    }
+    Ok(())
+}
+
+fn patch_existing_core_xml(existing: &str, overrides: &DocumentMetadata) -> Option<String> {
+    let mut reader = Reader::from_str(existing);
+    let mut writer = Writer::new(Vec::with_capacity(existing.len() + 256));
+
+    let mut root_depth: usize = 0;
+    let mut saw_root = false;
+    let mut skip_depth: usize = 0;
+
+    let mut wrote_title = false;
+    let mut wrote_author = false;
+    let mut wrote_subject = false;
+    let mut wrote_keywords = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                if skip_depth > 0 {
+                    skip_depth += 1;
+                    continue;
+                }
+                if root_depth == 0 {
+                    let mut root = e.to_owned();
+                    ensure_core_namespaces(&mut root, overrides);
+                    writer.write_event(Event::Start(root)).ok()?;
+                    root_depth = 1;
+                    saw_root = true;
+                } else if root_depth == 1 {
+                    let override_val = match match_core_field(e.local_name().as_ref()) {
+                        Some(CoreField::Title) if overrides.title.is_some() => {
+                            wrote_title = true;
+                            overrides.title.as_deref()
+                        }
+                        Some(CoreField::Author) if overrides.author.is_some() => {
+                            wrote_author = true;
+                            overrides.author.as_deref()
+                        }
+                        Some(CoreField::Subject) if overrides.subject.is_some() => {
+                            wrote_subject = true;
+                            overrides.subject.as_deref()
+                        }
+                        Some(CoreField::Keywords) if overrides.keywords.is_some() => {
+                            wrote_keywords = true;
+                            overrides.keywords.as_deref()
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(val) = override_val {
+                        let name = e.name();
+                        let tag_str = std::str::from_utf8(name.as_ref()).ok()?;
+                        write_simple_element(&mut writer, tag_str, val).ok()?;
+                        skip_depth = 1;
+                    } else {
+                        writer.write_event(Event::Start(e)).ok()?;
+                        root_depth += 1;
+                    }
+                } else {
+                    writer.write_event(Event::Start(e)).ok()?;
+                    root_depth += 1;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if skip_depth > 0 {
+                    continue;
+                }
+                if root_depth == 0 {
+                    // Self-closing root <cp:coreProperties .../>
+                    let mut root = e.to_owned();
+                    ensure_core_namespaces(&mut root, overrides);
+                    let end = root.to_end().into_owned();
+                    writer.write_event(Event::Start(root)).ok()?;
+                    write_missing_overrides(&mut writer, overrides, false, false, false, false)
+                        .ok()?;
+                    writer.write_event(Event::End(end)).ok()?;
+                    saw_root = true;
+                } else if root_depth == 1 {
+                    let override_val = match match_core_field(e.local_name().as_ref()) {
+                        Some(CoreField::Title) if overrides.title.is_some() => {
+                            wrote_title = true;
+                            overrides.title.as_deref()
+                        }
+                        Some(CoreField::Author) if overrides.author.is_some() => {
+                            wrote_author = true;
+                            overrides.author.as_deref()
+                        }
+                        Some(CoreField::Subject) if overrides.subject.is_some() => {
+                            wrote_subject = true;
+                            overrides.subject.as_deref()
+                        }
+                        Some(CoreField::Keywords) if overrides.keywords.is_some() => {
+                            wrote_keywords = true;
+                            overrides.keywords.as_deref()
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(val) = override_val {
+                        let name = e.name();
+                        let tag_str = std::str::from_utf8(name.as_ref()).ok()?;
+                        write_simple_element(&mut writer, tag_str, val).ok()?;
+                    } else {
+                        writer.write_event(Event::Empty(e)).ok()?;
+                    }
+                } else {
+                    writer.write_event(Event::Empty(e)).ok()?;
+                }
+            }
+            Ok(Event::End(e)) => {
+                if skip_depth > 0 {
+                    skip_depth -= 1;
+                    continue;
+                }
+                if root_depth == 1 {
+                    write_missing_overrides(
+                        &mut writer,
+                        overrides,
+                        wrote_title,
+                        wrote_author,
+                        wrote_subject,
+                        wrote_keywords,
+                    )
+                    .ok()?;
+                    writer.write_event(Event::End(e)).ok()?;
+                    root_depth = 0;
+                } else {
+                    root_depth = root_depth.saturating_sub(1);
+                    writer.write_event(Event::End(e)).ok()?;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(other) => {
+                if skip_depth == 0 {
+                    writer.write_event(other).ok()?;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+
+    if !saw_root {
+        return None;
+    }
+
+    String::from_utf8(writer.into_inner()).ok()
+}
+
+/// Build standard OOXML `docProps/core.xml` content.
+///
+/// When `existing_core_xml` is `Some`, all existing elements (`dcterms:created`,
+/// `dcterms:modified`, `cp:lastModifiedBy`, `cp:revision`, `dc:description`, etc.)
+/// and non-overridden fields are preserved while only the overridden fields in
+/// `metadata` are updated or inserted.
+pub fn build_core_properties_xml(
+    metadata: &DocumentMetadata,
+    existing_core_xml: Option<&[u8]>,
+) -> String {
+    if let Some(existing_bytes) = existing_core_xml {
+        if let Ok(existing_str) = std::str::from_utf8(existing_bytes) {
+            if let Some(patched) = patch_existing_core_xml(existing_str, metadata) {
+                return patched;
+            }
+            let merged =
+                extract_core_metadata_from_xml(existing_str).merge_with_overrides(metadata);
+            return build_fresh_core_properties_xml(&merged);
+        }
+    }
+    build_fresh_core_properties_xml(metadata)
+}
+
+/// Minimal `_rels/.rels` XML referencing both `word/document.xml` and `docProps/core.xml`.
+pub fn minimal_rels_with_core() -> &'static str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n\
+  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>\n\
+  <Relationship Id=\"rIdCoreMeta\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>\n\
+</Relationships>\n"
+}
+
+fn choose_unused_rid(rel_xml: &str) -> String {
+    let base = "rIdCoreMeta";
+    let is_used = |cand: &str| {
+        rel_xml.contains(&format!("\"{}\"", cand)) || rel_xml.contains(&format!("'{}'", cand))
+    };
+    if !is_used(base) {
+        return base.to_string();
+    }
+    for idx in 1u32.. {
+        let cand = format!("{}{}", base, idx);
+        if !is_used(&cand) {
+            return cand;
+        }
+    }
+    unreachable!()
+}
+
+fn insert_before_closing_or_expand_self_closing(
+    xml: &str,
+    tag_name: &str,
+    insertion: &str,
+) -> Option<String> {
+    let close_tag = format!("</{}>", tag_name);
+    if let Some(end_pos) = xml.find(&close_tag) {
+        let mut out = String::with_capacity(xml.len() + insertion.len());
+        out.push_str(&xml[..end_pos]);
+        out.push_str(insertion);
+        out.push_str(&xml[end_pos..]);
+        return Some(out);
+    }
+
+    let open_needle = format!("<{}", tag_name);
+    let mut cursor = 0;
+    while let Some(rel) = xml[cursor..].find(&open_needle) {
+        let start = cursor + rel;
+        let after = start + open_needle.len();
+        let boundary_ok = xml
+            .as_bytes()
+            .get(after)
+            .is_some_and(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'));
+        if boundary_ok {
+            if let Some(gt_rel) =
+                crate::docx_adapt::xml_util::find_tag_closing_bracket(&xml[after..])
+            {
+                let abs_gt = after + gt_rel;
+                let tag_slice = &xml[start..=abs_gt];
+                if let Some(stripped) = tag_slice.trim_end().strip_suffix("/>") {
+                    let open_prefix = stripped.trim_end();
+                    let mut out =
+                        String::with_capacity(xml.len() + insertion.len() + close_tag.len() + 2);
+                    out.push_str(&xml[..start]);
+                    out.push_str(open_prefix);
+                    out.push_str(">\n");
+                    out.push_str(insertion);
+                    out.push_str(&close_tag);
+                    out.push_str(&xml[abs_gt + 1..]);
+                    return Some(out);
+                }
+            }
+        }
+        cursor = after;
+    }
+
+    None
+}
+
 /// Patch `[Content_Types].xml` or `_rels/.rels` to register `docProps/core.xml` if absent.
-pub fn patch_core_manifest_entry(name: &str, data: Vec<u8>) -> Vec<u8> {
+/// Returns `(bytes, modified)` where `modified` is `true` only when the XML was changed.
+pub fn patch_core_manifest_entry(name: &str, data: Vec<u8>) -> (Vec<u8>, bool) {
     if name == "[Content_Types].xml" {
-        let mut ct_str = String::from_utf8_lossy(&data).to_string();
+        let ct_str = String::from_utf8_lossy(&data);
         if !ct_str.contains("docProps/core.xml") {
-            if let Some(end_pos) = ct_str.find("</Types>") {
-                ct_str.insert_str(
-                    end_pos,
-                    "<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>\n",
-                );
-                return ct_str.into_bytes();
+            let entry = "<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>\n";
+            if let Some(updated) =
+                insert_before_closing_or_expand_self_closing(&ct_str, "Types", entry)
+            {
+                return (updated.into_bytes(), true);
             }
         }
     } else if name == "_rels/.rels" {
-        let mut rel_str = String::from_utf8_lossy(&data).to_string();
+        let rel_str = String::from_utf8_lossy(&data);
         if !rel_str.contains("docProps/core.xml") {
-            if let Some(end_pos) = rel_str.find("</Relationships>") {
-                rel_str.insert_str(
-                    end_pos,
-                    "<Relationship Id=\"rIdCoreMeta\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>\n",
-                );
-                return rel_str.into_bytes();
+            let rid = choose_unused_rid(&rel_str);
+            let entry = format!(
+                "<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>\n",
+                rid
+            );
+            if let Some(updated) =
+                insert_before_closing_or_expand_self_closing(&rel_str, "Relationships", &entry)
+            {
+                return (updated.into_bytes(), true);
             }
         }
     }
-    data
+    (data, false)
 }
 
 /// Inject or update metadata in DOCX bytes in memory.
@@ -133,10 +514,6 @@ pub fn inject_docx_metadata(
     if metadata.is_empty() {
         return Ok(docx_bytes.to_vec());
     }
-
-    let existing = extract_docx_metadata(docx_bytes);
-    let merged = existing.merge_with_overrides(metadata);
-    let new_core_xml = build_core_properties_xml(&merged);
 
     let cursor = Cursor::new(docx_bytes);
     let mut archive = ZipArchive::new(cursor).map_err(|e| ConversionError {
@@ -149,6 +526,8 @@ pub fn inject_docx_metadata(
     let opt = SimpleFileOptions::default();
 
     let mut replaced_core = false;
+    let mut saw_rels = false;
+    let mut total_read_bytes: u64 = 0;
 
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(|e| ConversionError {
@@ -158,6 +537,13 @@ pub fn inject_docx_metadata(
         let name = file.name().to_string();
 
         if name == "docProps/core.xml" {
+            let existing = crate::docx_adapt::read_zip_entry_bounded(
+                &mut file,
+                &name,
+                crate::format::docx::MAX_DOCX_AUX_XML_BYTES,
+                &mut total_read_bytes,
+            )?;
+            let new_core_xml = build_core_properties_xml(metadata, Some(&existing));
             zip_writer
                 .start_file(&name, opt)
                 .map_err(|e| ConversionError {
@@ -175,34 +561,43 @@ pub fn inject_docx_metadata(
         }
 
         if name == "[Content_Types].xml" || name == "_rels/.rels" {
-            let max_aux = crate::format::docx::MAX_DOCX_AUX_XML_BYTES;
-            let mut data = Vec::new();
-            (&mut file)
-                .take(max_aux + 1)
-                .read_to_end(&mut data)
-                .map_err(|e| ConversionError {
-                    kind: ConversionErrorKind::CorruptInput,
-                    message: format!("Error reading content of {}: {}", name, e),
-                })?;
-            if data.len() as u64 > max_aux {
-                return Err(ConversionError {
-                    kind: ConversionErrorKind::ResourceLimit,
-                    message: format!("XML entry '{}' exceeds auxiliary size limit", name),
-                });
+            if name == "_rels/.rels" {
+                saw_rels = true;
             }
+            let data = crate::docx_adapt::read_zip_entry_bounded(
+                &mut file,
+                &name,
+                crate::format::docx::MAX_DOCX_AUX_XML_BYTES,
+                &mut total_read_bytes,
+            )?;
 
-            let data = patch_core_manifest_entry(&name, data);
-
-            zip_writer
-                .start_file(&name, opt)
-                .map_err(|e| ConversionError {
-                    kind: ConversionErrorKind::Internal,
-                    message: format!("Error writing entry {}: {}", name, e),
+            let (patched, changed) = patch_core_manifest_entry(&name, data);
+            if changed {
+                zip_writer
+                    .start_file(&name, opt)
+                    .map_err(|e| ConversionError {
+                        kind: ConversionErrorKind::Internal,
+                        message: format!("Error writing entry {}: {}", name, e),
+                    })?;
+                zip_writer
+                    .write_all(&patched)
+                    .map_err(|e| ConversionError {
+                        kind: ConversionErrorKind::Internal,
+                        message: format!("Error writing data for {}: {}", name, e),
+                    })?;
+            } else {
+                drop(file);
+                let fresh = archive.by_index(i).map_err(|e| ConversionError {
+                    kind: ConversionErrorKind::CorruptInput,
+                    message: format!("Error reopening zip entry {}: {}", i, e),
                 })?;
-            zip_writer.write_all(&data).map_err(|e| ConversionError {
-                kind: ConversionErrorKind::Internal,
-                message: format!("Error writing data for {}: {}", name, e),
-            })?;
+                zip_writer
+                    .raw_copy_file(fresh)
+                    .map_err(|e| ConversionError {
+                        kind: ConversionErrorKind::Internal,
+                        message: format!("Error raw-copying entry {}: {}", name, e),
+                    })?;
+            }
             continue;
         }
 
@@ -215,6 +610,7 @@ pub fn inject_docx_metadata(
     }
 
     if !replaced_core {
+        let new_core_xml = build_core_properties_xml(metadata, None);
         zip_writer
             .start_file("docProps/core.xml", opt)
             .map_err(|e| ConversionError {
@@ -227,6 +623,21 @@ pub fn inject_docx_metadata(
                 kind: ConversionErrorKind::Internal,
                 message: format!("Error writing core.xml: {}", e),
             })?;
+
+        if !saw_rels {
+            zip_writer
+                .start_file("_rels/.rels", opt)
+                .map_err(|e| ConversionError {
+                    kind: ConversionErrorKind::Internal,
+                    message: format!("Error appending _rels/.rels: {}", e),
+                })?;
+            zip_writer
+                .write_all(minimal_rels_with_core().as_bytes())
+                .map_err(|e| ConversionError {
+                    kind: ConversionErrorKind::Internal,
+                    message: format!("Error writing _rels/.rels: {}", e),
+                })?;
+        }
     }
 
     zip_writer.finish().map_err(|e| ConversionError {
@@ -249,7 +660,7 @@ mod tests {
             subject: Some("Docx Subject".to_string()),
             keywords: Some("k1, k2".to_string()),
         };
-        let xml = build_core_properties_xml(&meta);
+        let xml = build_core_properties_xml(&meta, None);
         assert!(xml.contains("<dc:title>Docx Title</dc:title>"));
         assert!(xml.contains("<dc:creator>Docx Author</dc:creator>"));
 
@@ -270,12 +681,69 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_tag_value_unescapes_and_skips_self_closing() {
-        let xml = "<cp:coreProperties><dc:title/><dc:creator>Alice &amp; Bob</dc:creator></cp:coreProperties>";
-        assert_eq!(extract_tag_value(xml, "dc:title"), None);
-        assert_eq!(
-            extract_tag_value(xml, "dc:creator").as_deref(),
-            Some("Alice & Bob")
-        );
+    fn test_extract_core_metadata_unescapes_and_skips_comments_and_self_closing() {
+        let xml = r#"<cp:coreProperties>
+            <!-- <dc:title>Comment Title</dc:title> -->
+            <dc:title/>
+            <dc:creator>Alice &amp; Bob &#x4E2D;</dc:creator>
+        </cp:coreProperties>"#;
+        let extracted = extract_core_metadata_from_xml(xml);
+        assert_eq!(extracted.title, None);
+        assert_eq!(extracted.author.as_deref(), Some("Alice & Bob 中"));
+    }
+
+    #[test]
+    fn test_build_core_properties_preserves_existing_elements() {
+        let existing = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dc:title>Old Title</dc:title>
+  <dc:creator>Original Author</dc:creator>
+  <dc:description>Important description</dc:description>
+  <cp:lastModifiedBy>Editor</cp:lastModifiedBy>
+  <cp:revision>7</cp:revision>
+  <dcterms:created xsi:type="dcterms:W3CDTF">2025-01-01T00:00:00Z</dcterms:created>
+  <dcterms:modified xsi:type="dcterms:W3CDTF">2025-06-01T12:00:00Z</dcterms:modified>
+</cp:coreProperties>"#;
+
+        let overrides = DocumentMetadata {
+            title: Some("New Title".to_string()),
+            subject: Some("New Subject".to_string()),
+            ..Default::default()
+        };
+
+        let rebuilt = build_core_properties_xml(&overrides, Some(existing));
+        let extracted = extract_core_metadata_from_xml(&rebuilt);
+        assert_eq!(extracted.title.as_deref(), Some("New Title"));
+        assert_eq!(extracted.author.as_deref(), Some("Original Author"));
+        assert_eq!(extracted.subject.as_deref(), Some("New Subject"));
+        assert!(rebuilt.contains("<dc:description>Important description</dc:description>"));
+        assert!(rebuilt.contains("<cp:lastModifiedBy>Editor</cp:lastModifiedBy>"));
+        assert!(rebuilt.contains("<cp:revision>7</cp:revision>"));
+        assert!(rebuilt.contains("2025-01-01T00:00:00Z"));
+        assert!(rebuilt.contains("2025-06-01T12:00:00Z"));
+    }
+
+    #[test]
+    fn test_patch_core_manifest_self_closing_and_rid_collision() {
+        let ct_self_closing =
+            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#
+                .to_vec();
+        let (patched_ct, changed_ct) =
+            patch_core_manifest_entry("[Content_Types].xml", ct_self_closing);
+        assert!(changed_ct);
+        let ct_str = String::from_utf8(patched_ct).unwrap();
+        assert!(ct_str.contains("docProps/core.xml"));
+        assert!(ct_str.contains("</Types>"));
+
+        let rels_collision = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdCoreMeta" Type="other" Target="other.xml"/></Relationships>"#.to_vec();
+        let (patched_rels, changed_rels) = patch_core_manifest_entry("_rels/.rels", rels_collision);
+        assert!(changed_rels);
+        let rels_str = String::from_utf8(patched_rels).unwrap();
+        assert!(rels_str.contains("Id=\"rIdCoreMeta1\""));
+        assert!(rels_str.contains("Target=\"docProps/core.xml\""));
+
+        // Second patch should be a no-op
+        let (_, changed_again) = patch_core_manifest_entry("_rels/.rels", rels_str.into_bytes());
+        assert!(!changed_again);
     }
 }

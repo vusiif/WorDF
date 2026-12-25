@@ -187,13 +187,15 @@ fn test_batch_resume_skips_up_to_date_output() {
     assert_eq!(res, Err(1), "Fails conversion on invalid docx, not skipped");
 
     std::thread::sleep(std::time::Duration::from_millis(50));
-    fs::write(&pdf_path, b"%PDF-1.4 dummy header trailer %%EOF").unwrap();
+    let dummy_pdf = b"%PDF-1.4 dummy header trailer %%EOF";
+    fs::write(&pdf_path, dummy_pdf).unwrap();
     let fp = crate::cli::resume::compute_conversion_fingerprint(
         b"dummy docx bytes",
+        Some("docx"),
         &config.options,
         config.strict,
     );
-    let _ = crate::cli::resume::write_resume_fingerprint(&pdf_path, &fp);
+    crate::cli::resume::write_resume_fingerprint(&pdf_path, &fp, dummy_pdf).unwrap();
 
     let summary =
         run_batch_conversion(&config).expect("Must succeed by skipping up-to-date output");
@@ -240,6 +242,38 @@ fn test_empty_batch_still_commits_report_json() {
     );
     let report = fs::read_to_string(&report_path).unwrap();
     assert!(report.contains("\"total\": 0"));
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_batch_rejects_stdout_report_json_dash() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "wordf_batch_dash_rep_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let input_dir = temp_dir.join("in");
+    let output_dir = temp_dir.join("out");
+    fs::create_dir_all(&input_dir).unwrap();
+    fs::create_dir_all(&output_dir).unwrap();
+
+    let config = BatchConfig {
+        input_dir,
+        output_dir,
+        report_json: Some(PathBuf::from("-")),
+        options: ConversionOptions::default(),
+        overwrite: false,
+        recursive: false,
+        strict: false,
+        resume: false,
+        jobs: Some(1),
+        verbose: false,
+        quiet: true,
+    };
+    assert_eq!(run_batch_conversion(&config), Err(2));
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

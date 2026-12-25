@@ -29,10 +29,11 @@ fn main() {
         Ok(df) => df,
         Err(code) => process::exit(code),
     };
-    if !discovered_fonts.font_dirs.is_empty()
-        && (!args.font_paths.is_empty() || env::var("DOCXIDE_FONTS").is_err())
-    {
-        if let Ok(joined) = env::join_paths(&discovered_fonts.font_dirs) {
+    // Only override DOCXIDE_FONTS when explicit --font-path flags were provided.
+    // When DOCXIDE_FONTS is already set (including pointing to a single font file),
+    // preserve it verbatim since docxide-pdf supports both files and directories.
+    if !args.font_paths.is_empty() {
+        if let Ok(joined) = env::join_paths(&args.font_paths) {
             env::set_var("DOCXIDE_FONTS", joined);
         }
     }
@@ -118,14 +119,25 @@ fn main() {
     }
 
     let is_streaming = input_path.as_os_str() == "-" || output_path.as_os_str() == "-";
-    let effective_overwrite = args.overwrite || (args.resume && !is_streaming);
+    let pdf_overwrite = args.overwrite
+        || (args.resume
+            && !is_streaming
+            && output_path.exists()
+            && crate::cli::resume::is_wor_df_managed_pdf(&output_path));
+    let report_overwrite = args.overwrite
+        || (args.resume
+            && args
+                .report_json
+                .as_deref()
+                .is_some_and(crate::cli::resume::is_wor_df_managed_report));
 
     // Route: Single File Conversion
     let target_paths = TargetPaths {
         input_path,
         output_pdf_path: output_path,
         report_json_path: args.report_json,
-        overwrite: effective_overwrite,
+        overwrite: pdf_overwrite,
+        report_overwrite,
     };
 
     let validated = match validate_and_isolate_targets(target_paths) {

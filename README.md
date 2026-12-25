@@ -51,6 +51,8 @@ match convert(input_docx_bytes, &options) {
 - `CorruptInput`: Damaged ZIP/CFB containers or invalid FIB blocks.
 - `ResourceLimit`: Defensible resource limits exceeded (size, entries, decompression ratio, image resolution).
 - `MissingFont`: Font lacks required CJK glyphs (fail-fast diagnostic).
+- `UnsupportedCapability`: Requested capability is not supported.
+- `PageOutOfRange`: Requested page selection is empty, invalid, duplicated, or out of range.
 - `BackendFailure`: Low-level rendering failure or 0-page PDF output.
 - `Internal`: Unrecoverable internal error.
 
@@ -72,7 +74,7 @@ wordf --version
 ```
 
 ### Options
-- `-o, --output <path>`: Required output PDF file path, or output directory when input is a directory. `-` streams the PDF to stdout (single-file mode only; rejected for directory batch input and for JSON reports).
+- `-o, --output <path>`: Required output PDF file path, or output directory when input is a directory. `-` streams the PDF to stdout (single-file mode only; rejected for directory batch input and for JSON reports). Input `-` reads a single document from stdin (incompatible with `--password-stdin`).
 - `--format <auto|doc|docx>`: Explicit format declaration (default: `auto`).
 - `--overwrite`: Allow replacing existing regular destination files. Default is race-safe no-clobber.
 - `--strict`: Fail with a non-zero exit code if any diagnostic warning is present (no PDF is delivered).
@@ -87,8 +89,8 @@ wordf --version
 - `--resume`: Skip conversion only when the target PDF passes integrity checks and matches the versioned conversion fingerprint (input hash, options, fonts, metadata, strict mode, engine version).
 - `-r, --recursive`: Recursively scan subdirectories in batch directory conversion.
 - `--report-json <path>`: Optional path to write a machine-readable JSON execution report (`-` rejected).
-- `--font-path <path>`: Optional local font file or directory for offline font injection.
-- `-j, --jobs <N>`: Worker thread count for batch directory conversion (default: logical CPU count, zero external dependencies).
+- `--font-path <path>`: Optional local font file or directory for offline font injection (repeatable or comma-separated).
+- `-j, --jobs <N>`: Worker thread count for batch directory conversion (default: logical CPU count, capped at `16`, zero external dependencies).
 - `-q, --quiet`: Suppress all diagnostic warnings on stderr.
 - `-v, --verbose`: Print detailed phase timings, font policy, and progress diagnostics to stderr.
 - `-h, --help`: Display help and exit (written to `stdout`).
@@ -104,7 +106,7 @@ wordf --version
 | **0** | Conversion and all requested outputs committed successfully | Committed |
 | **1** | Batch directory conversion finished with at least one failed document (per-file results are in the batch summary / JSON report) | Mixed (per-file) |
 | **2** | CLI argument errors, alias conflicts, `-` used for a JSON report or for batch-mode output, deprecated P0 syntax | Not committed |
-| **3** | Unsupported format, explicit format mismatch, encrypted file, missing font glyph | Not committed |
+| **3** | Unsupported format, explicit format mismatch, encrypted file, missing font glyph, `--strict` warning rejection, `PageOutOfRange` / `UnsupportedCapability` | Not committed |
 | **4** | File I/O, parent directory missing, existing file without `--overwrite`, symlink target | Not committed |
 | **5** | Corrupt or invalid Word container / stream | Not committed |
 | **6** | Defensible resource budget exceeded (size, entries, ratio, pixels) | Not committed |
@@ -181,7 +183,7 @@ WorDF is engineered for ultra-lightweight deployments:
 
 | Cargo Feature Flag | Default | Release Size | Description |
 |---|:---:|:---:|---|
-| `embedded-cjk-font` | **Yes** | **~12.8 MB** | Bundles Deflate-compressed CJK font in binary with lazy runtime decompression. Zero external setup needed. |
+| `embedded-cjk-font` | **Yes** | **~10.7–12.8 MB** | Bundles Zstandard (level 22) compressed CJK font in binary with lazy runtime decompression. Zero external setup needed. |
 | `--no-default-features` | No | **~4.9 MB** | Disables font bundling for cloud, container, and embedded environments where system fonts are already present or for non-CJK workloads. |
 
 ---

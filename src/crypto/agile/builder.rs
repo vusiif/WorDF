@@ -11,29 +11,41 @@ use super::{
 };
 use crate::crypto::cipher::{aes_cbc_encrypt, HashAlgorithm};
 
-/// Helper for constructing standard MS-OFFCRYPTO Agile encrypted CFB package in tests.
-pub fn build_agile_encrypted_cfb_for_test(docx_bytes: &[u8], password: &str) -> Vec<u8> {
-    build_agile_encrypted_cfb_with_spin_for_test(docx_bytes, password, 1_000)
+fn hash_algo_xml_name(algo: HashAlgorithm) -> &'static str {
+    match algo {
+        HashAlgorithm::Sha512 => "SHA512",
+        HashAlgorithm::Sha256 => "SHA256",
+        HashAlgorithm::Sha1 => "SHA1",
+    }
 }
 
-pub fn build_agile_encrypted_cfb_with_spin_for_test(
+/// Construct raw `(EncryptionInfo, EncryptedPackage)` streams with configurable
+/// keyData and password-encryptor algorithms/key sizes (including asymmetric keyBits).
+pub(crate) fn build_agile_encrypted_streams_custom(
     docx_bytes: &[u8],
     password: &str,
     spin_count: u32,
-) -> Vec<u8> {
-    let (salt, enc_algo, key_bytes) = ([0x7au8; 16], HashAlgorithm::Sha512, 32usize);
-    let h = derive_password_hash(password, &salt, spin_count, enc_algo);
-    let k_input = derive_key(&h, &BLOCK_KEY_VERIFIER_INPUT, key_bytes, enc_algo);
-    let k_val = derive_key(&h, &BLOCK_KEY_VERIFIER_VALUE, key_bytes, enc_algo);
-    let k_key = derive_key(&h, &BLOCK_KEY_KEY_VALUE, key_bytes, enc_algo);
+    key_data_algo: HashAlgorithm,
+    key_data_bits: usize,
+    pwd_algo: HashAlgorithm,
+    pwd_bits: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let salt = [0x7au8; 16];
+    let key_data_bytes = key_data_bits / 8;
+    let pwd_key_bytes = pwd_bits / 8;
+
+    let h = derive_password_hash(password, &salt, spin_count, pwd_algo);
+    let k_input = derive_key(&h, &BLOCK_KEY_VERIFIER_INPUT, pwd_key_bytes, pwd_algo);
+    let k_val = derive_key(&h, &BLOCK_KEY_VERIFIER_VALUE, pwd_key_bytes, pwd_algo);
+    let k_key = derive_key(&h, &BLOCK_KEY_KEY_VALUE, pwd_key_bytes, pwd_algo);
 
     let ver_input = [0x55u8; 16];
-    let mut ver_hash_padded = enc_algo.digest(&ver_input);
+    let mut ver_hash_padded = pwd_algo.digest(&ver_input);
     while !ver_hash_padded.len().is_multiple_of(16) {
         ver_hash_padded.push(0);
     }
 
-    let pkg_key = [0x33u8; 32];
+    let pkg_key = vec![0x33u8; key_data_bytes];
     let enc_ver_input = aes_cbc_encrypt(&k_input, &salt, &ver_input).unwrap();
     let enc_ver_val = aes_cbc_encrypt(&k_val, &salt, &ver_hash_padded).unwrap();
     let enc_key_val = aes_cbc_encrypt(&k_key, &salt, &pkg_key).unwrap();
@@ -53,24 +65,32 @@ pub fn build_agile_encrypted_cfb_with_spin_for_test(
         let mut seg_hash_buf = Vec::with_capacity(salt.len() + 4);
         seg_hash_buf.extend_from_slice(&salt);
         seg_hash_buf.extend_from_slice(&(seg_idx as u32).to_le_bytes());
-        let seg_iv_hash = enc_algo.digest(&seg_hash_buf);
+        let seg_iv_hash = key_data_algo.digest(&seg_hash_buf);
         pkg_stream
             .extend_from_slice(&aes_cbc_encrypt(&pkg_key, &seg_iv_hash[..16], &slice).unwrap());
     }
 
-    let hmac_salt = [0x5au8; 64];
+    let dig_len = key_data_algo.digest_size();
+    let hmac_salt = vec![0x5au8; dig_len];
+    let mut hmac_salt_padded = hmac_salt.clone();
+    while !hmac_salt_padded.len().is_multiple_of(16) {
+        hmac_salt_padded.push(0);
+    }
     let mut iv1_buf = Vec::new();
     iv1_buf.extend_from_slice(&salt);
     iv1_buf.extend_from_slice(&BLOCK_KEY_DATA_INTEGRITY_HMAC_KEY);
-    let iv1 = enc_algo.digest(&iv1_buf);
-    let enc_hmac_key = aes_cbc_encrypt(&pkg_key, &iv1[..16], &hmac_salt).unwrap();
+    let iv1 = key_data_algo.digest(&iv1_buf);
+    let enc_hmac_key = aes_cbc_encrypt(&pkg_key, &iv1[..16], &hmac_salt_padded).unwrap();
 
-    let computed_hmac = enc_algo.hmac(&hmac_salt, &pkg_stream);
+    let mut computed_hmac_padded = key_data_algo.hmac(&hmac_salt, &pkg_stream);
+    while !computed_hmac_padded.len().is_multiple_of(16) {
+        computed_hmac_padded.push(0);
+    }
     let mut iv2_buf = Vec::new();
     iv2_buf.extend_from_slice(&salt);
     iv2_buf.extend_from_slice(&BLOCK_KEY_DATA_INTEGRITY_HMAC_VALUE);
-    let iv2 = enc_algo.digest(&iv2_buf);
-    let enc_hmac_val = aes_cbc_encrypt(&pkg_key, &iv2[..16], &computed_hmac).unwrap();
+    let iv2 = key_data_algo.digest(&iv2_buf);
+    let enc_hmac_val = aes_cbc_encrypt(&pkg_key, &iv2[..16], &computed_hmac_padded).unwrap();
 
     let (s_b64, v_in, v_val, k_val, h_key, h_val) = (
         BASE64_STANDARD.encode(salt),
@@ -81,8 +101,18 @@ pub fn build_agile_encrypted_cfb_with_spin_for_test(
         BASE64_STANDARD.encode(enc_hmac_val),
     );
     let xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><encryption xmlns=\"http://schemas.microsoft.com/office/2006/encryption\"><keyData saltSize=\"16\" blockSize=\"16\" keyBits=\"256\" hashAlgorithm=\"SHA512\" cipherAlgorithm=\"AES\" saltValue=\"{0}\"/><dataIntegrity encryptedHmacKey=\"{4}\" encryptedHmacValue=\"{5}\"/><keyEncryptors><keyEncryptor uri=\"http://schemas.microsoft.com/office/2006/keyEncryptor/password\"><p:encryptedKey xmlns:p=\"http://schemas.microsoft.com/office/2006/keyEncryptor/password\" spinCount=\"{1}\" saltSize=\"16\" blockSize=\"16\" keyBits=\"256\" hashAlgorithm=\"SHA512\" saltValue=\"{0}\" encryptedVerifierHashInput=\"{2}\" encryptedVerifierHashValue=\"{3}\" encryptedKeyValue=\"{6}\"/></keyEncryptor></keyEncryptors></encryption>",
-        s_b64, spin_count, v_in, v_val, h_key, h_val, k_val
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><encryption xmlns=\"http://schemas.microsoft.com/office/2006/encryption\"><keyData saltSize=\"16\" blockSize=\"16\" keyBits=\"{kd_bits}\" hashAlgorithm=\"{kd_algo}\" cipherAlgorithm=\"AES\" cipherChaining=\"ChainingModeCBC\" saltValue=\"{s_b64}\"/><dataIntegrity encryptedHmacKey=\"{h_key}\" encryptedHmacValue=\"{h_val}\"/><keyEncryptors><keyEncryptor uri=\"http://schemas.microsoft.com/office/2006/keyEncryptor/password\"><p:encryptedKey xmlns:p=\"http://schemas.microsoft.com/office/2006/keyEncryptor/password\" spinCount=\"{spin_count}\" saltSize=\"16\" blockSize=\"16\" keyBits=\"{p_bits}\" hashAlgorithm=\"{p_algo}\" cipherAlgorithm=\"AES\" cipherChaining=\"ChainingModeCBC\" saltValue=\"{s_b64}\" encryptedVerifierHashInput=\"{v_in}\" encryptedVerifierHashValue=\"{v_val}\" encryptedKeyValue=\"{k_val}\"/></keyEncryptor></keyEncryptors></encryption>",
+        kd_bits = key_data_bits,
+        kd_algo = hash_algo_xml_name(key_data_algo),
+        s_b64 = s_b64,
+        h_key = h_key,
+        h_val = h_val,
+        spin_count = spin_count,
+        p_bits = pwd_bits,
+        p_algo = hash_algo_xml_name(pwd_algo),
+        v_in = v_in,
+        v_val = v_val,
+        k_val = k_val
     );
 
     let mut info_bytes = Vec::new();
@@ -90,6 +120,29 @@ pub fn build_agile_encrypted_cfb_with_spin_for_test(
     info_bytes.extend_from_slice(&4u16.to_le_bytes());
     info_bytes.extend_from_slice(&0x40u32.to_le_bytes());
     info_bytes.extend_from_slice(xml.as_bytes());
+
+    (info_bytes, pkg_stream)
+}
+
+/// Helper for constructing standard MS-OFFCRYPTO Agile encrypted CFB package in tests.
+pub fn build_agile_encrypted_cfb_for_test(docx_bytes: &[u8], password: &str) -> Vec<u8> {
+    build_agile_encrypted_cfb_with_spin_for_test(docx_bytes, password, 1_000)
+}
+
+pub fn build_agile_encrypted_cfb_with_spin_for_test(
+    docx_bytes: &[u8],
+    password: &str,
+    spin_count: u32,
+) -> Vec<u8> {
+    let (info_bytes, pkg_stream) = build_agile_encrypted_streams_custom(
+        docx_bytes,
+        password,
+        spin_count,
+        HashAlgorithm::Sha512,
+        256,
+        HashAlgorithm::Sha512,
+        256,
+    );
 
     let mut cursor = Cursor::new(Vec::new());
     {

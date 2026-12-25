@@ -7,8 +7,7 @@ pub mod family;
 pub mod resolver;
 
 use std::ops::Deref;
-#[cfg(feature = "embedded-cjk-font")]
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub use chain::{FallbackFontItem, FontFallbackChain};
 pub use cmap::{FontCmap, Format12Group, Format4Subtable};
@@ -122,14 +121,26 @@ pub fn count_cjk_chars(text: &str) -> usize {
     text.chars().filter(|&c| is_cjk_char(c)).count()
 }
 
-static EMBEDDED_FONT_CMAP: std::sync::OnceLock<Option<FontCmap>> = std::sync::OnceLock::new();
+static EMBEDDED_FONT_CMAP: OnceLock<Option<Arc<FontCmap>>> = OnceLock::new();
 
-/// Returns pre-parsed, cached FontCmap for the embedded font bytes,
+/// Returns pre-parsed, cached `FontCmap` for the built-in embedded font bytes,
 /// ensuring Format 4 and Format 12 tables are parsed at most once across the process lifetime.
-pub fn get_or_init_embedded_font_cmap(embedded_bytes: &[u8]) -> Option<&'static FontCmap> {
-    EMBEDDED_FONT_CMAP
-        .get_or_init(|| FontCmap::from_bytes(embedded_bytes))
-        .as_ref()
+///
+/// Any slice that is not the exact built-in embedded font buffer is parsed directly
+/// without reading or poisoning the process-global `EMBEDDED_FONT_CMAP` cache.
+pub fn get_or_init_embedded_font_cmap(embedded_bytes: &[u8]) -> Option<Arc<FontCmap>> {
+    if has_embedded_cjk_font() {
+        let builtin = embedded_cjk_font_bytes();
+        if !builtin.is_empty()
+            && std::ptr::eq(embedded_bytes.as_ptr(), builtin.as_ptr())
+            && embedded_bytes.len() == builtin.len()
+        {
+            return EMBEDDED_FONT_CMAP
+                .get_or_init(|| FontCmap::from_bytes(builtin).map(Arc::new))
+                .clone();
+        }
+    }
+    FontCmap::from_bytes(embedded_bytes).map(Arc::new)
 }
 
 #[cfg(test)]
@@ -158,5 +169,17 @@ mod tests {
     fn test_cjk_char_count() {
         assert_eq!(count_cjk_chars("Hello, 世界！"), 3);
         assert_eq!(count_cjk_chars("Plain ASCII 123"), 0);
+    }
+
+    #[test]
+    fn test_embedded_cmap_cache_not_poisoned_by_arbitrary_bytes() {
+        // Calling with invalid arbitrary bytes must return None without poisoning the cache.
+        assert!(get_or_init_embedded_font_cmap(b"not a valid font").is_none());
+        #[cfg(feature = "embedded-cjk-font")]
+        {
+            let builtin = embedded_cjk_font_bytes();
+            let cmap = get_or_init_embedded_font_cmap(builtin);
+            assert!(cmap.is_some(), "Embedded font cmap must remain valid");
+        }
     }
 }

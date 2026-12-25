@@ -1,3 +1,5 @@
+// Modified by WorDF: bounded table merge grid column calculations with saturating arithmetic.
+
 use std::collections::HashMap;
 
 use crate::fonts::{FontEntry, font_key_buf};
@@ -20,7 +22,7 @@ pub(super) fn cell_span_width(col_widths: &[f32], grid_col: usize, span: usize) 
     // Clamp the start too: malformed tables (missing tblGrid, gridSpan
     // overrun) can push grid_col past the grid — yield 0 instead of panicking.
     let start = grid_col.min(col_widths.len());
-    col_widths[start..col_widths.len().min(grid_col + span)]
+    col_widths[start..col_widths.len().min(grid_col.saturating_add(span))]
         .iter()
         .sum()
 }
@@ -1711,16 +1713,19 @@ pub(super) fn compute_merge_spans(
     table: &Table,
     row_layouts: &[RowLayout],
 ) -> HashMap<(usize, usize), f32> {
+    const MAX_TABLE_COLS: usize = 1_024;
     // Build a grid index: vmerge_grid[row][grid_col] = VMerge value
     let max_cols = table
         .rows
         .iter()
         .map(|r| {
+            let cells_span = r.cells.iter().fold(0usize, |acc, c| {
+                acc.saturating_add(c.grid_span.clamp(1, MAX_TABLE_COLS as u16) as usize)
+            });
             r.grid_before
-                + r.cells
-                    .iter()
-                    .map(|c| c.grid_span.max(1) as usize)
-                    .sum::<usize>()
+                .min(MAX_TABLE_COLS)
+                .saturating_add(cells_span)
+                .min(MAX_TABLE_COLS)
         })
         .max()
         .unwrap_or(0);

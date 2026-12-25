@@ -1,3 +1,5 @@
+// Modified by WorDF: clamped shadow mask dimensions and guarded buffer allocation with checked_mul.
+
 use pdf_writer::Content;
 
 /// Set fill color from an RGB byte array.
@@ -52,6 +54,8 @@ pub(super) fn stroke_color_or_black(content: &mut Content, color: Option<[u8; 3]
 /// so half-resolution is sufficient; PDF `interpolate(true)` smooths the rest.
 pub(super) const SHADOW_SCALE: f32 = 0.5;
 
+const MAX_SHADOW_MASK_DIM: u32 = 2048;
+
 /// Generate a grayscale blur mask for a drop shadow.
 /// Returns `(pixel_data, pixel_width, pixel_height)`.
 /// The interior rectangle is opaque at `alpha`; the exterior fades via
@@ -62,12 +66,13 @@ pub(super) fn generate_shadow_mask(
     blur_radius: f32,
     alpha: f32,
 ) -> (Vec<u8>, u32, u32) {
-    let total_w = width_pt + 2.0 * blur_radius;
-    let total_h = height_pt + 2.0 * blur_radius;
-    let px_w = (total_w * SHADOW_SCALE).ceil().max(1.0) as u32;
-    let px_h = (total_h * SHADOW_SCALE).ceil().max(1.0) as u32;
+    let total_w = (width_pt + 2.0 * blur_radius).max(0.0);
+    let total_h = (height_pt + 2.0 * blur_radius).max(0.0);
+    let px_w = ((total_w * SHADOW_SCALE).ceil().max(1.0) as u32).clamp(1, MAX_SHADOW_MASK_DIM);
+    let px_h = ((total_h * SHADOW_SCALE).ceil().max(1.0) as u32).clamp(1, MAX_SHADOW_MASK_DIM);
 
-    let mut buf = vec![0u8; (px_w * px_h) as usize];
+    let pixel_count = (px_w as usize).checked_mul(px_h as usize).unwrap_or(1);
+    let mut buf = vec![0u8; pixel_count];
 
     // Fill interior rectangle (the shadow body before blur)
     let pad_x = (blur_radius * SHADOW_SCALE).round() as u32;
@@ -104,7 +109,13 @@ fn box_blur_3pass(buf: &mut [u8], px_w: u32, px_h: u32, box_r: usize) {
     }
     let w = px_w as usize;
     let h = px_h as usize;
-    let mut tmp = vec![0u8; w * h];
+    let Some(len) = w.checked_mul(h) else {
+        return;
+    };
+    if len == 0 || buf.len() < len {
+        return;
+    }
+    let mut tmp = vec![0u8; len];
     for _pass in 0..3 {
         // Horizontal pass: buf -> tmp
         for y in 0..h {
@@ -227,10 +238,13 @@ pub(super) fn generate_inner_shadow_mask(
     blur_radius: f32,
     alpha: f32,
 ) -> (Vec<u8>, u32, u32) {
-    let px_w = (width_pt * SHADOW_SCALE).ceil().max(1.0) as u32;
-    let px_h = (height_pt * SHADOW_SCALE).ceil().max(1.0) as u32;
+    let px_w =
+        ((width_pt.max(0.0) * SHADOW_SCALE).ceil().max(1.0) as u32).clamp(1, MAX_SHADOW_MASK_DIM);
+    let px_h =
+        ((height_pt.max(0.0) * SHADOW_SCALE).ceil().max(1.0) as u32).clamp(1, MAX_SHADOW_MASK_DIM);
 
-    let mut buf = vec![0u8; (px_w * px_h) as usize];
+    let pixel_count = (px_w as usize).checked_mul(px_h as usize).unwrap_or(1);
+    let mut buf = vec![0u8; pixel_count];
     let inner_val = (alpha * 255.0).round().min(255.0) as u8;
     let border_px = (blur_radius * SHADOW_SCALE).round().max(1.0) as u32;
 

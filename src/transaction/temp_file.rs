@@ -94,12 +94,31 @@ pub fn generate_unpredictable_temp_name(kind: &str) -> Result<String, io::Error>
 
 pub struct TempFileGuard {
     pub path: PathBuf,
-    pub file: fs::File,
+    pub file: Option<fs::File>,
     pub committed: bool,
 }
 
 impl TempFileGuard {
+    /// Write all bytes to the temporary file, flush to disk with `sync_all()`,
+    /// and close the underlying OS file handle so atomic rename can proceed
+    /// safely on Windows (`share_mode(0)`) and Unix alike.
+    pub fn write_all_and_sync(&mut self, data: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let mut file = self.file.take().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Temporary file handle was already closed",
+            )
+        })?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        Ok(())
+    }
+
     pub fn cleanup(&mut self) {
+        // Always release the file handle before unlinking (required on Windows with share_mode(0)).
+        drop(self.file.take());
         if !self.committed && self.path.exists() {
             let _ = fs::remove_file(&self.path);
         }
@@ -151,7 +170,7 @@ pub fn create_exclusive_temp_file(target_path: &Path, kind: &str) -> Result<Temp
                 let file = unsafe { fs::File::from_raw_fd(fd) };
                 return Ok(TempFileGuard {
                     path: temp_path,
-                    file,
+                    file: Some(file),
                     committed: false,
                 });
             }
@@ -168,13 +187,15 @@ pub fn create_exclusive_temp_file(target_path: &Path, kind: &str) -> Result<Temp
 
         #[cfg(windows)]
         {
+            use std::os::windows::fs::OpenOptionsExt;
+
             let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
+            opts.write(true).create_new(true).share_mode(0);
             match opts.open(&temp_path) {
                 Ok(file) => {
                     return Ok(TempFileGuard {
                         path: temp_path,
-                        file,
+                        file: Some(file),
                         committed: false,
                     });
                 }

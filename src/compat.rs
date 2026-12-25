@@ -2,9 +2,40 @@
 //! License: GPL-3.0-or-later
 
 use crate::backend;
+use crate::crypto;
 use crate::docx_adapt;
 use crate::format;
 use crate::{ConversionOptions, InputFormat};
+
+fn guard_input_size_and_encryption(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > format::MAX_INPUT_BYTES {
+        return Err(format!(
+            "Input size ({} bytes) exceeds maximum allowed limit of {} bytes (128 MiB)",
+            bytes.len(),
+            format::MAX_INPUT_BYTES
+        ));
+    }
+    crypto::decrypt_office_document(bytes, None).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn guard_doc_input(bytes: &[u8]) -> Result<(), String> {
+    guard_input_size_and_encryption(bytes)?;
+    format::validate_doc_package(bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn guard_docx_input(bytes: &[u8]) -> Result<(), String> {
+    guard_input_size_and_encryption(bytes)?;
+    format::validate_docx_package(bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn guard_docx_adapt_input(bytes: &[u8]) -> Result<(), String> {
+    guard_input_size_and_encryption(bytes)?;
+    format::docx::validate_docx_zip_limits(bytes, false).map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 pub fn detect_format(bytes: &[u8]) -> InputFormat {
     match format::detect_format_magic(bytes) {
@@ -21,6 +52,8 @@ pub fn convert_route_a_doc_rwml_with_fonts(
     bytes: &[u8],
     fonts: &[Vec<u8>],
 ) -> Result<(Vec<u8>, Vec<String>), String> {
+    guard_doc_input(bytes)?;
+
     let document = rwml::Document::open(bytes).map_err(|e| format!("rwml open error: {:?}", e))?;
     let rendered = rwml::try_render_pdf_with_fonts_and_report(&document.model(), fonts)
         .map_err(|e| format!("rwml render error: {:?}", e))?;
@@ -108,6 +141,7 @@ fn convert_doc_route_b_compat(
     bytes: &[u8],
     opts: &ConversionOptions,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
+    guard_doc_input(bytes)?;
     let out = backend::convert_doc_route_b(bytes, opts).map_err(|e| e.to_string())?;
     let warns = out.warnings.into_iter().map(|w| w.message).collect();
     Ok((out.pdf, warns))
@@ -117,6 +151,7 @@ fn convert_docx_route_c_compat(
     bytes: &[u8],
     opts: &ConversionOptions,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
+    guard_docx_input(bytes)?;
     let out = backend::convert_docx_route_c(bytes, opts).map_err(|e| e.to_string())?;
     let warns = out.warnings.into_iter().map(|w| w.message).collect();
     Ok((out.pdf, warns))
@@ -127,6 +162,7 @@ pub fn adapt_docx_cjk_in_memory(
     fallback_font: Option<&str>,
     available_fonts: &[String],
 ) -> Result<(Vec<u8>, usize), String> {
+    guard_docx_adapt_input(bytes)?;
     docx_adapt::adapt_docx_cjk_in_memory(bytes, fallback_font, available_fonts)
         .map(|(cow, count)| (cow.into_owned(), count))
         .map_err(|e| e.to_string())
@@ -138,6 +174,7 @@ pub fn adapt_docx_cjk_in_memory_with_bytes(
     fallback_font_bytes: Option<&[u8]>,
     available_fonts: &[String],
 ) -> Result<(Vec<u8>, usize), String> {
+    guard_docx_adapt_input(bytes)?;
     docx_adapt::adapt_docx_cjk_in_memory_with_bytes(
         bytes,
         fallback_font,

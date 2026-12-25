@@ -5,10 +5,14 @@ pub mod agile;
 pub mod cipher;
 
 use crate::{ConversionError, ConversionErrorKind};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, ErrorKind, Read};
+use std::path::Path;
 
 /// CFB / OLE2 compound document magic header bytes.
 pub const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+/// Maximum permitted size for `/EncryptionInfo` stream (1 MiB).
+pub const MAX_ENCRYPTION_INFO_BYTES: usize = 1024 * 1024;
 
 /// Inspect document bytes. If encrypted, attempt decryption with password if provided.
 /// Returns `Ok(Some(decrypted_bytes))` if successfully decrypted,
@@ -32,15 +36,28 @@ pub fn decrypt_office_document(
     if bytes.len() >= 8 && bytes[..8] == CFB_MAGIC {
         let cursor = Cursor::new(bytes);
         if let Ok(mut comp) = cfb::CompoundFile::open(cursor) {
+            let mut stream_count = 0usize;
             let mut has_encrypted_stream = false;
             let mut has_word_document = false;
 
             for entry in comp.walk() {
+                stream_count += 1;
+                if stream_count > crate::format::doc::MAX_DOC_STREAMS {
+                    return Err(ConversionError {
+                        kind: ConversionErrorKind::ResourceLimit,
+                        message: format!(
+                            "CFB stream count exceeds maximum limit of {}",
+                            crate::format::doc::MAX_DOC_STREAMS
+                        ),
+                    });
+                }
                 if entry.is_stream() {
-                    let name = entry.name();
-                    if name == "EncryptedPackage" || name == "EncryptionInfo" {
+                    let path = entry.path();
+                    if path == Path::new("/EncryptedPackage")
+                        || path == Path::new("/EncryptionInfo")
+                    {
                         has_encrypted_stream = true;
-                    } else if name == "WordDocument" {
+                    } else if path == Path::new("/WordDocument") {
                         has_word_document = true;
                     }
                 }
@@ -52,7 +69,7 @@ pub fn decrypt_office_document(
                     _ => {
                         return Err(ConversionError {
                             kind: ConversionErrorKind::Encrypted,
-                            message: "Document is password-protected. Please provide a decryption password via --password <PASSWORD>.".to_string(),
+                            message: "Document is password-protected. Please provide a decryption password via --password-prompt, --password-file, --password-env, or --password.".to_string(),
                         });
                     }
                 };
@@ -60,7 +77,12 @@ pub fn decrypt_office_document(
                 let mut info_bytes = Vec::new();
                 match comp.open_stream("/EncryptionInfo") {
                     Ok(s) => {
-                        let _ = s.take(1024 * 1024 + 1).read_to_end(&mut info_bytes);
+                        s.take(MAX_ENCRYPTION_INFO_BYTES as u64 + 1)
+                            .read_to_end(&mut info_bytes)
+                            .map_err(|e| ConversionError {
+                                kind: ConversionErrorKind::CorruptInput,
+                                message: format!("Failed to read '/EncryptionInfo' stream: {}", e),
+                            })?;
                     }
                     Err(_) => {
                         return Err(ConversionError {
@@ -70,13 +92,28 @@ pub fn decrypt_office_document(
                         });
                     }
                 }
+                if info_bytes.len() > MAX_ENCRYPTION_INFO_BYTES {
+                    return Err(ConversionError {
+                        kind: ConversionErrorKind::ResourceLimit,
+                        message: format!(
+                            "EncryptionInfo stream size exceeds maximum allowed limit of {} bytes (1 MiB)",
+                            MAX_ENCRYPTION_INFO_BYTES
+                        ),
+                    });
+                }
 
                 let mut pkg_bytes = Vec::new();
                 match comp.open_stream("/EncryptedPackage") {
                     Ok(s) => {
-                        let _ = s
-                            .take(crate::format::MAX_INPUT_BYTES as u64 + 1)
-                            .read_to_end(&mut pkg_bytes);
+                        s.take(crate::format::MAX_INPUT_BYTES as u64 + 1)
+                            .read_to_end(&mut pkg_bytes)
+                            .map_err(|e| ConversionError {
+                                kind: ConversionErrorKind::CorruptInput,
+                                message: format!(
+                                    "Failed to read '/EncryptedPackage' stream: {}",
+                                    e
+                                ),
+                            })?;
                     }
                     Err(_) => {
                         return Err(ConversionError {
@@ -86,6 +123,15 @@ pub fn decrypt_office_document(
                         });
                     }
                 }
+                if pkg_bytes.len() > crate::format::MAX_INPUT_BYTES {
+                    return Err(ConversionError {
+                        kind: ConversionErrorKind::ResourceLimit,
+                        message: format!(
+                            "EncryptedPackage stream size exceeds maximum allowed limit of {} bytes (128 MiB)",
+                            crate::format::MAX_INPUT_BYTES
+                        ),
+                    });
+                }
 
                 let decrypted = agile::decrypt_agile_package(&info_bytes, &pkg_bytes, pwd)?;
                 return Ok(Some(decrypted));
@@ -94,7 +140,16 @@ pub fn decrypt_office_document(
             if has_word_document {
                 if let Ok(mut s) = comp.open_stream("/WordDocument") {
                     let mut fib_header = [0u8; 32];
-                    if s.read(&mut fib_header).unwrap_or(0) >= 16 {
+                    let mut read_len = 0usize;
+                    while read_len < fib_header.len() {
+                        match s.read(&mut fib_header[read_len..]) {
+                            Ok(0) => break,
+                            Ok(n) => read_len += n,
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    if read_len >= 16 {
                         let flags = u16::from_le_bytes([fib_header[10], fib_header[11]]);
                         let encrypted = (flags & 0x0100) != 0 || (flags & 0x8000) != 0;
                         if encrypted {

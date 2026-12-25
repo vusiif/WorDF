@@ -9,6 +9,7 @@ pub struct Format4Subtable {
     pub id_deltas: Vec<i16>,
     pub id_range_offsets: Vec<u16>,
     pub subtable_offset: usize,
+    pub subtable_len: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -32,12 +33,16 @@ impl FontCmap {
             if bytes.len() < 16 {
                 return None;
             }
-            u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize
+            usize::try_from(u32::from_be_bytes([
+                bytes[12], bytes[13], bytes[14], bytes[15],
+            ]))
+            .ok()?
         } else {
             0
         };
 
-        if bytes.len() < font_offset + 12 {
+        let header_end = font_offset.checked_add(12)?;
+        if header_end > bytes.len() {
             return None;
         }
 
@@ -45,24 +50,34 @@ impl FontCmap {
             u16::from_be_bytes([bytes[font_offset + 4], bytes[font_offset + 5]]) as usize;
         let mut cmap_offset = None;
         for i in 0..num_tables {
-            let entry = font_offset + 12 + i * 16;
-            if entry + 16 > bytes.len() {
+            let Some(entry) = i
+                .checked_mul(16)
+                .and_then(|off| header_end.checked_add(off))
+            else {
+                break;
+            };
+            let Some(entry_end) = entry.checked_add(16) else {
+                break;
+            };
+            if entry_end > bytes.len() {
                 break;
             }
             if &bytes[entry..entry + 4] == b"cmap" {
-                let off = u32::from_be_bytes([
+                let off = usize::try_from(u32::from_be_bytes([
                     bytes[entry + 8],
                     bytes[entry + 9],
                     bytes[entry + 10],
                     bytes[entry + 11],
-                ]) as usize;
+                ]))
+                .ok()?;
                 cmap_offset = Some(off);
                 break;
             }
         }
 
         let cmap_offset = cmap_offset?;
-        if cmap_offset + 4 > bytes.len() {
+        let cmap_header_end = cmap_offset.checked_add(4)?;
+        if cmap_header_end > bytes.len() {
             return None;
         }
 
@@ -72,18 +87,28 @@ impl FontCmap {
         let mut format12_groups = Vec::new();
 
         for i in 0..num_subtables {
-            let sub_entry = cmap_offset + 4 + i * 8;
-            if sub_entry + 8 > bytes.len() {
+            let Some(sub_entry) = i
+                .checked_mul(8)
+                .and_then(|off| cmap_header_end.checked_add(off))
+            else {
+                break;
+            };
+            let Some(sub_entry_end) = sub_entry.checked_add(8) else {
+                break;
+            };
+            if sub_entry_end > bytes.len() {
                 break;
             }
             let platform_id = u16::from_be_bytes([bytes[sub_entry], bytes[sub_entry + 1]]);
             let encoding_id = u16::from_be_bytes([bytes[sub_entry + 2], bytes[sub_entry + 3]]);
-            let off = u32::from_be_bytes([
+            let Ok(off) = usize::try_from(u32::from_be_bytes([
                 bytes[sub_entry + 4],
                 bytes[sub_entry + 5],
                 bytes[sub_entry + 6],
                 bytes[sub_entry + 7],
-            ]) as usize;
+            ])) else {
+                continue;
+            };
             let Some(sub_offset) = cmap_offset.checked_add(off) else {
                 continue;
             };
@@ -91,7 +116,10 @@ impl FontCmap {
             let is_unicode =
                 (platform_id == 0) || (platform_id == 3 && (encoding_id == 1 || encoding_id == 10));
 
-            if !is_unicode || sub_offset + 2 > bytes.len() {
+            let Some(sub_format_end) = sub_offset.checked_add(2) else {
+                continue;
+            };
+            if !is_unicode || sub_format_end > bytes.len() {
                 continue;
             }
 
@@ -118,11 +146,13 @@ impl FontCmap {
     }
 
     fn parse_format_4(bytes: &[u8], offset: usize) -> Option<Format4Subtable> {
-        if offset + 14 > bytes.len() {
+        let header_end = offset.checked_add(14)?;
+        if header_end > bytes.len() {
             return None;
         }
         let length = u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
-        if offset + length > bytes.len() || length < 14 {
+        let subtable_end = offset.checked_add(length)?;
+        if subtable_end > bytes.len() || length < 14 {
             return None;
         }
 
@@ -132,36 +162,38 @@ impl FontCmap {
             return None;
         }
 
-        let end_code_offset = offset + 14;
-        let start_code_offset = end_code_offset + seg_count * 2 + 2; // skip reservedPad
-        let id_delta_offset = start_code_offset + seg_count * 2;
-        let id_range_offset = id_delta_offset + seg_count * 2;
+        let seg_bytes = seg_count.checked_mul(2)?;
+        let end_code_offset = header_end;
+        let start_code_offset = end_code_offset.checked_add(seg_bytes)?.checked_add(2)?; // skip reservedPad
+        let id_delta_offset = start_code_offset.checked_add(seg_bytes)?;
+        let id_range_offset = id_delta_offset.checked_add(seg_bytes)?;
+        let arrays_end = id_range_offset.checked_add(seg_bytes)?;
 
-        if id_range_offset + seg_count * 2 > offset + length {
+        if arrays_end > subtable_end {
             return None;
         }
 
         let mut end_codes = Vec::with_capacity(seg_count);
         for i in 0..seg_count {
-            let p = end_code_offset + i * 2;
+            let p = end_code_offset.checked_add(i.checked_mul(2)?)?;
             end_codes.push(u16::from_be_bytes([bytes[p], bytes[p + 1]]));
         }
 
         let mut start_codes = Vec::with_capacity(seg_count);
         for i in 0..seg_count {
-            let p = start_code_offset + i * 2;
+            let p = start_code_offset.checked_add(i.checked_mul(2)?)?;
             start_codes.push(u16::from_be_bytes([bytes[p], bytes[p + 1]]));
         }
 
         let mut id_deltas = Vec::with_capacity(seg_count);
         for i in 0..seg_count {
-            let p = id_delta_offset + i * 2;
+            let p = id_delta_offset.checked_add(i.checked_mul(2)?)?;
             id_deltas.push(i16::from_be_bytes([bytes[p], bytes[p + 1]]));
         }
 
         let mut id_range_offsets = Vec::with_capacity(seg_count);
         for i in 0..seg_count {
-            let p = id_range_offset + i * 2;
+            let p = id_range_offset.checked_add(i.checked_mul(2)?)?;
             id_range_offsets.push(u16::from_be_bytes([bytes[p], bytes[p + 1]]));
         }
 
@@ -172,37 +204,44 @@ impl FontCmap {
             id_deltas,
             id_range_offsets,
             subtable_offset: offset,
+            subtable_len: length,
         })
     }
 
     fn parse_format_12(bytes: &[u8], offset: usize) -> Option<Vec<Format12Group>> {
-        if offset + 16 > bytes.len() {
+        let header_end = offset.checked_add(16)?;
+        if header_end > bytes.len() {
             return None;
         }
-        let length = u32::from_be_bytes([
+        let length = usize::try_from(u32::from_be_bytes([
             bytes[offset + 4],
             bytes[offset + 5],
             bytes[offset + 6],
             bytes[offset + 7],
-        ]) as usize;
-        if offset + length > bytes.len() || length < 16 {
+        ]))
+        .ok()?;
+        let subtable_end = offset.checked_add(length)?;
+        if subtable_end > bytes.len() || length < 16 {
             return None;
         }
 
-        let num_groups = u32::from_be_bytes([
+        let num_groups = usize::try_from(u32::from_be_bytes([
             bytes[offset + 12],
             bytes[offset + 13],
             bytes[offset + 14],
             bytes[offset + 15],
-        ]) as usize;
+        ]))
+        .ok()?;
 
-        if offset + 16 + num_groups * 12 > offset + length {
+        let groups_bytes = num_groups.checked_mul(12)?;
+        let groups_end = header_end.checked_add(groups_bytes)?;
+        if groups_end > subtable_end {
             return None;
         }
 
         let mut groups = Vec::with_capacity(num_groups);
         for i in 0..num_groups {
-            let p = offset + 16 + i * 12;
+            let p = header_end.checked_add(i.checked_mul(12)?)?;
             let start_char_code =
                 u32::from_be_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]);
             let end_char_code =
@@ -229,9 +268,10 @@ impl FontCmap {
             if idx < groups.len() {
                 let g = &groups[idx];
                 if code >= g.start_char_code && code <= g.end_char_code {
-                    let gid = g.start_glyph_id + (code - g.start_char_code);
-                    if gid > 0 {
-                        return true;
+                    if let Some(gid) = g.start_glyph_id.checked_add(code - g.start_char_code) {
+                        if gid > 0 {
+                            return true;
+                        }
                     }
                 }
             }
@@ -272,7 +312,9 @@ impl FontCmap {
             let glyph_addr = id_range_offset_addr
                 .checked_add(id_range_offset)?
                 .checked_add(code_diff)?;
-            if glyph_addr + 2 <= font_bytes.len() {
+            let subtable_end = sub.subtable_offset.checked_add(sub.subtable_len)?;
+            let limit = subtable_end.min(font_bytes.len());
+            if glyph_addr.checked_add(2)? <= limit {
                 let raw_id =
                     u16::from_be_bytes([font_bytes[glyph_addr], font_bytes[glyph_addr + 1]]);
                 if raw_id == 0 {
@@ -284,5 +326,50 @@ impl FontCmap {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format12_start_glyph_id_overflow_safe() {
+        let cmap = FontCmap {
+            format4_subtables: Vec::new(),
+            format12_groups: vec![vec![Format12Group {
+                start_char_code: 0x4E00,
+                end_char_code: 0x4E10,
+                start_glyph_id: u32::MAX,
+            }]],
+        };
+        // Exact start_char_code has offset 0 -> u32::MAX (valid non-zero gid)
+        assert!(cmap.has_glyph('\u{4E00}', &[]));
+        // Subsequent code point would overflow u32::MAX + 1 -> must not panic and must return false
+        assert!(!cmap.has_glyph('\u{4E01}', &[]));
+    }
+
+    #[test]
+    fn test_format4_glyph_addr_bounded_by_subtable_len() {
+        // Construct a Format4Subtable whose id_range_offset points past subtable_len
+        // even though font_bytes is larger.
+        let sub = Format4Subtable {
+            seg_count: 1,
+            end_codes: vec![0x4E05],
+            start_codes: vec![0x4E00],
+            id_deltas: vec![0],
+            id_range_offsets: vec![100],
+            subtable_offset: 0,
+            subtable_len: 32,
+        };
+        let cmap = FontCmap {
+            format4_subtables: vec![sub],
+            format12_groups: Vec::new(),
+        };
+        let font_bytes = vec![0x01u8; 256];
+        assert!(
+            !cmap.has_glyph('\u{4E00}', &font_bytes),
+            "Must reject glyph lookup outside Format 4 subtable_len"
+        );
     }
 }

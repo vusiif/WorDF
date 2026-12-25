@@ -1,7 +1,6 @@
 //! JSON execution report construction for the single-file route.
 //! License: GPL-3.0-or-later
 
-use std::io::Write;
 use std::path::Path;
 
 use super::SingleConfig;
@@ -11,7 +10,8 @@ use wordf::transaction::{atomic_commit_rename, create_exclusive_temp_file};
 use wordf::Diagnostic;
 
 pub(super) struct ReportMeta<'a> {
-    pub input_bytes: &'a [u8],
+    pub effective_bytes: &'a [u8],
+    pub raw_input_len: usize,
     pub warnings: &'a [Diagnostic],
     pub pdf_bytes_len: usize,
     pub page_count: u32,
@@ -21,8 +21,8 @@ pub(super) struct ReportMeta<'a> {
 }
 
 pub(super) fn build_report_json(config: &SingleConfig<'_>, meta: &ReportMeta<'_>) -> String {
-    let is_doc = meta.input_bytes.starts_with(&wordf::format::DOC_MAGIC);
-    let is_docx = meta.input_bytes.starts_with(&wordf::format::ZIP_MAGIC);
+    let is_doc = meta.effective_bytes.starts_with(&wordf::format::DOC_MAGIC);
+    let is_docx = meta.effective_bytes.starts_with(&wordf::format::ZIP_MAGIC);
     let (fmt, b_name, b_ver) = if is_doc {
         ("doc", "rwml+docxide-pdf", "0.1.4+0.19.0")
     } else if is_docx {
@@ -37,7 +37,7 @@ pub(super) fn build_report_json(config: &SingleConfig<'_>, meta: &ReportMeta<'_>
         tool_name: TOOL_NAME,
         tool_version: TOOL_VERSION,
         input_format: fmt,
-        input_bytes: meta.input_bytes.len(),
+        input_bytes: meta.raw_input_len,
         backend_name: b_name,
         backend_version: b_ver,
         conversion_status: meta.conversion_status,
@@ -61,15 +61,11 @@ pub(super) fn write_report_file(
     let json = build_report_json(config, meta);
     let mut g = create_exclusive_temp_file(rep_path, "rep")
         .map_err(|code| format!("exclusive temp file creation failed (exit code {})", code))?;
-    if let Err(e) = g
-        .file
-        .write_all(json.as_bytes())
-        .and_then(|_| g.file.flush())
-    {
+    if let Err(e) = g.write_all_and_sync(json.as_bytes()) {
         g.cleanup();
-        return Err(format!("write failed: {}", e));
+        return Err(format!("write/sync failed: {}", e));
     }
-    match atomic_commit_rename(&g.path, rep_path, config.validated.overwrite) {
+    match atomic_commit_rename(&g.path, rep_path, config.validated.report_overwrite) {
         Ok(()) => {
             g.committed = true;
             Ok(())

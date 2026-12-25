@@ -21,9 +21,20 @@ impl PageRange {
             return Err("Page range specification cannot be empty".to_string());
         }
 
+        const MAX_PARSE_ITERATIONS: usize = MAX_PAGE_COUNT * 2;
         let mut page_set = BTreeSet::new();
+        let mut segment_count = 0usize;
+        let mut total_iterations = 0usize;
 
         for part in trimmed.split(',') {
+            segment_count += 1;
+            if segment_count > MAX_PAGE_COUNT {
+                return Err(format!(
+                    "Page range specification exceeds maximum allowed segment limit ({})",
+                    MAX_PAGE_COUNT
+                ));
+            }
+
             let part = part.trim();
             if part.is_empty() {
                 return Err("Empty segment in page range specification".to_string());
@@ -54,6 +65,20 @@ impl PageRange {
                         MAX_PAGE_NUMBER
                     ));
                 }
+                let range_len = end - start + 1;
+                if range_len > MAX_PAGE_COUNT {
+                    return Err(format!(
+                        "Page range {}-{} selects {} pages, exceeding maximum allowed limit ({})",
+                        start, end, range_len, MAX_PAGE_COUNT
+                    ));
+                }
+                total_iterations = total_iterations.saturating_add(range_len);
+                if total_iterations > MAX_PARSE_ITERATIONS {
+                    return Err(format!(
+                        "Page range specification exceeds maximum allowed expansion work ({})",
+                        MAX_PARSE_ITERATIONS
+                    ));
+                }
                 for p in start..=end {
                     page_set.insert(p - 1);
                     if page_set.len() > MAX_PAGE_COUNT {
@@ -74,6 +99,13 @@ impl PageRange {
                     return Err(format!(
                         "Page number exceeds maximum allowed limit ({})",
                         MAX_PAGE_NUMBER
+                    ));
+                }
+                total_iterations = total_iterations.saturating_add(1);
+                if total_iterations > MAX_PARSE_ITERATIONS {
+                    return Err(format!(
+                        "Page range specification exceeds maximum allowed expansion work ({})",
+                        MAX_PARSE_ITERATIONS
                     ));
                 }
                 page_set.insert(p - 1);
@@ -115,6 +147,12 @@ impl PageRange {
 
 /// Validate raw page indices passed directly via ConversionOptions.pages.
 pub fn validate_page_indices(indices: &[usize]) -> Result<(), crate::ConversionError> {
+    if indices.is_empty() {
+        return Err(crate::ConversionError {
+            kind: crate::ConversionErrorKind::PageOutOfRange,
+            message: "Page indices cannot be empty".to_string(),
+        });
+    }
     if indices.len() > MAX_PAGE_COUNT {
         return Err(crate::ConversionError {
             kind: crate::ConversionErrorKind::PageOutOfRange,
@@ -123,6 +161,13 @@ pub fn validate_page_indices(indices: &[usize]) -> Result<(), crate::ConversionE
                 indices.len(),
                 MAX_PAGE_COUNT
             ),
+        });
+    }
+    if indices.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(crate::ConversionError {
+            kind: crate::ConversionErrorKind::PageOutOfRange,
+            message: "Page indices must be strictly increasing (sorted and deduplicated)"
+                .to_string(),
         });
     }
     for &idx in indices {
@@ -201,5 +246,33 @@ mod tests {
 
         assert!(validate_page_indices(&[0, 1, 2]).is_ok());
         assert!(validate_page_indices(&[MAX_PAGE_NUMBER]).is_err());
+    }
+
+    #[test]
+    fn test_validate_page_indices_empty_duplicate_unsorted() {
+        let err_empty = validate_page_indices(&[]).unwrap_err();
+        assert_eq!(err_empty.kind, crate::ConversionErrorKind::PageOutOfRange);
+
+        let err_dup = validate_page_indices(&[0, 2, 2, 3]).unwrap_err();
+        assert_eq!(err_dup.kind, crate::ConversionErrorKind::PageOutOfRange);
+        assert!(err_dup.message.contains("strictly increasing"));
+
+        let err_unsorted = validate_page_indices(&[0, 3, 1]).unwrap_err();
+        assert_eq!(
+            err_unsorted.kind,
+            crate::ConversionErrorKind::PageOutOfRange
+        );
+        assert!(err_unsorted.message.contains("strictly increasing"));
+    }
+
+    #[test]
+    fn test_parse_repeated_segment_dos_defense() {
+        let repeated = ["1-10000"; 5].join(",");
+        let err = PageRange::parse(&repeated).unwrap_err();
+        assert!(err.contains("expansion work"));
+
+        let too_many_segments = vec!["1"; MAX_PAGE_COUNT + 1].join(",");
+        let err_seg = PageRange::parse(&too_many_segments).unwrap_err();
+        assert!(err_seg.contains("segment limit"));
     }
 }

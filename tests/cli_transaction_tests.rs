@@ -1291,20 +1291,49 @@ fn test_case_31_cli_multi_font_fallback_chain() {
         "Single font lacking '乙' must fail in strict analyze mode"
     );
 
-    // 2. Multi-font fallback chain (both alpha and beta) covers all glyphs -> succeeds
+    // 2. Multi-font fallback chain (both alpha and beta) covers all glyphs ->
+    //    analyze succeeds with 0 missing glyphs, emits font.fallback (parity with convert),
+    //    and --strict rejects the font.fallback warning just like convert --strict.
     let chain_arg = format!("{},{}", font_a.to_string_lossy(), font_b.to_string_lossy());
+    let rep_path = dir.join("chain_analyze.json");
     let out_chain = Command::new(&bin)
+        .arg(&in_file)
+        .arg("--analyze")
+        .arg("--font-path")
+        .arg(&chain_arg)
+        .arg("--report-json")
+        .arg(&rep_path)
+        .output()
+        .expect("Failed to execute wordf in multi-font chain mode");
+    assert_eq!(
+        out_chain.status.code(),
+        Some(0),
+        "Multi-font fallback chain covering all glyphs must succeed in analyze mode"
+    );
+    let rep_json = fs::read_to_string(&rep_path).unwrap();
+    assert!(
+        !rep_json.contains("font.missing_glyphs"),
+        "Must have zero missing glyphs when chain covers all chars: {}",
+        rep_json
+    );
+    assert!(
+        rep_json.contains("font.fallback"),
+        "Analyze must report font.fallback consistently with convert(): {}",
+        rep_json
+    );
+
+    let out_chain_strict = Command::new(&bin)
         .arg(&in_file)
         .arg("--analyze")
         .arg("--strict")
         .arg("--font-path")
         .arg(&chain_arg)
         .output()
-        .expect("Failed to execute wordf in multi-font chain mode");
+        .expect("Failed to execute wordf in strict multi-font chain mode");
     assert_eq!(
-        out_chain.status.code(),
-        Some(0),
-        "Multi-font fallback chain covering all glyphs must succeed in strict analyze mode"
+        out_chain_strict.status.code(),
+        Some(3),
+        "Analyze --strict must reject font.fallback warning consistently with convert --strict"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -2277,6 +2306,280 @@ fn test_case_48_font_resolver_multi_tier_conversion() {
     assert!(out_file.exists());
     let pdf_bytes = fs::read(&out_file).unwrap();
     assert!(pdf_bytes.starts_with(b"%PDF-"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_case_49_sidecar_report_collision_rejected() {
+    let bin = get_bin_path();
+    let dir = setup_test_sandbox("case49_sidecar_collision");
+    let in_file = dir.join("doc.docx");
+    let out_pdf = dir.join("out.pdf");
+    let sidecar_as_report = dir.join("out.pdf.wordf-fingerprint");
+
+    fs::write(&in_file, make_test_docx("Sidecar collision check")).unwrap();
+
+    let out = Command::new(&bin)
+        .arg(&in_file)
+        .arg("-o")
+        .arg(&out_pdf)
+        .arg("--report-json")
+        .arg(&sidecar_as_report)
+        .output()
+        .expect("Failed to run wordf");
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "Report path colliding with <out_pdf>.wordf-fingerprint must be rejected with exit 2"
+    );
+    assert!(!out_pdf.exists());
+    assert!(!sidecar_as_report.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_case_50_resume_does_not_clobber_unmanaged_pdf_or_report() {
+    let bin = get_bin_path();
+    let dir = setup_test_sandbox("case50_resume_unmanaged");
+    let in_file = dir.join("doc.docx");
+    let unmanaged_pdf = dir.join("existing.pdf");
+    let unmanaged_rep = dir.join("existing.txt");
+
+    fs::write(&in_file, make_test_docx("Unmanaged file safety")).unwrap();
+    fs::write(&unmanaged_pdf, b"IMPORTANT USER PDF WITHOUT SIDECAR").unwrap();
+    fs::write(&unmanaged_rep, b"IMPORTANT USER NOTES").unwrap();
+
+    let out1 = Command::new(&bin)
+        .arg(&in_file)
+        .arg("-o")
+        .arg(&unmanaged_pdf)
+        .arg("--resume")
+        .output()
+        .expect("Failed to run wordf");
+    assert_eq!(
+        out1.status.code(),
+        Some(4),
+        "--resume without --overwrite must refuse to clobber unmanaged existing PDF"
+    );
+    assert_eq!(
+        fs::read(&unmanaged_pdf).unwrap(),
+        b"IMPORTANT USER PDF WITHOUT SIDECAR"
+    );
+
+    let managed_pdf = dir.join("fresh.pdf");
+    let out2 = Command::new(&bin)
+        .arg(&in_file)
+        .arg("-o")
+        .arg(&managed_pdf)
+        .arg("--resume")
+        .arg("--report-json")
+        .arg(&unmanaged_rep)
+        .output()
+        .expect("Failed to run wordf");
+    assert_eq!(
+        out2.status.code(),
+        Some(4),
+        "--resume without --overwrite must refuse to clobber unmanaged report file"
+    );
+    assert_eq!(fs::read(&unmanaged_rep).unwrap(), b"IMPORTANT USER NOTES");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_case_51_batch_report_dash_and_password_stdin_conflict() {
+    let bin = get_bin_path();
+    let dir = setup_test_sandbox("case51_cli_conflicts");
+    let in_dir = dir.join("in");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&in_dir).unwrap();
+    fs::write(in_dir.join("a.docx"), make_test_docx("Batch dash check")).unwrap();
+
+    // 1. Batch --report-json - must exit 2 and never create ./-
+    let out_batch = Command::new(&bin)
+        .current_dir(&dir)
+        .arg(&in_dir)
+        .arg("-o")
+        .arg(&out_dir)
+        .arg("--report-json")
+        .arg("-")
+        .output()
+        .expect("Failed to run batch wordf");
+    assert_eq!(out_batch.status.code(), Some(2));
+    assert!(!dir.join("-").exists(), "Must never create literal './-'");
+
+    // 2. Stdin input '-' combined with --password-stdin must exit 2
+    let out_stdin = Command::new(&bin)
+        .arg("-")
+        .arg("-o")
+        .arg(dir.join("stdin_out.pdf"))
+        .arg("--password-stdin")
+        .output()
+        .expect("Failed to run stdin conflict check");
+    assert_eq!(out_stdin.status.code(), Some(2));
+
+    // 3. Repeated identical password flag must exit 2
+    let out_dup = Command::new(&bin)
+        .arg(in_dir.join("a.docx"))
+        .arg("-o")
+        .arg(dir.join("dup.pdf"))
+        .arg("--password")
+        .arg("one")
+        .arg("--password")
+        .arg("two")
+        .output()
+        .expect("Failed to run duplicate password flag check");
+    assert_eq!(out_dup.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_case_52_encrypted_docx_strict_and_report_format_parity() {
+    let bin = get_bin_path();
+    let dir = setup_test_sandbox("case52_enc_docx_parity");
+    let in_dir = dir.join("in");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&in_dir).unwrap();
+
+    let password = "StrictParityPass!";
+    let docx = make_test_docx("Encrypted DOCX Strict Parity Test");
+    let encrypted = wordf::crypto::agile::build_agile_encrypted_cfb_for_test(&docx, password);
+    let enc_file = in_dir.join("secret.docx");
+    fs::write(&enc_file, &encrypted).unwrap();
+
+    // 1. Single-file JSON report must identify format as "docx" (not "doc")
+    let single_pdf = dir.join("single.pdf");
+    let single_rep = dir.join("single.json");
+    let out_single = Command::new(&bin)
+        .arg(&enc_file)
+        .arg("-o")
+        .arg(&single_pdf)
+        .arg("--password")
+        .arg(password)
+        .arg("--strict")
+        .arg("--report-json")
+        .arg(&single_rep)
+        .output()
+        .expect("Failed single encrypted strict run");
+    assert_eq!(
+        out_single.status.code(),
+        Some(0),
+        "Encrypted .docx must not trigger false extension_mismatch in single --strict: {}",
+        String::from_utf8_lossy(&out_single.stderr)
+    );
+    let rep_text = fs::read_to_string(&single_rep).unwrap();
+    assert!(
+        rep_text.contains(r#""format": "docx""#),
+        "Encrypted .docx report must declare format 'docx', got: {}",
+        rep_text
+    );
+
+    // 2. --analyze --strict on encrypted .docx must succeed (exit 0)
+    let out_analyze = Command::new(&bin)
+        .arg(&enc_file)
+        .arg("--analyze")
+        .arg("--strict")
+        .arg("--password")
+        .arg(password)
+        .output()
+        .expect("Failed analyze encrypted strict run");
+    assert_eq!(
+        out_analyze.status.code(),
+        Some(0),
+        "Encrypted .docx must not trigger false extension_mismatch in --analyze --strict: {}",
+        String::from_utf8_lossy(&out_analyze.stderr)
+    );
+
+    // 3. Batch --strict on encrypted .docx must succeed (exit 0)
+    let out_batch = Command::new(&bin)
+        .arg(&in_dir)
+        .arg("-o")
+        .arg(&out_dir)
+        .arg("--password")
+        .arg(password)
+        .arg("--strict")
+        .output()
+        .expect("Failed batch encrypted strict run");
+    assert_eq!(
+        out_batch.status.code(),
+        Some(0),
+        "Encrypted .docx must not trigger false extension_mismatch in batch --strict: {}",
+        String::from_utf8_lossy(&out_batch.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_case_53_resume_canonical_metadata_and_midfile_tamper() {
+    let bin = get_bin_path();
+    let dir = setup_test_sandbox("case53_resume_hardened");
+    let in_file = dir.join("doc.docx");
+    let out_pdf = dir.join("doc.pdf");
+    fs::write(&in_file, make_test_docx("Resume hardened content")).unwrap();
+
+    // 1. Initial conversion with --title "fooA:bar"
+    let out1 = Command::new(&bin)
+        .arg(&in_file)
+        .arg("-o")
+        .arg(&out_pdf)
+        .arg("--title")
+        .arg("fooA:bar")
+        .output()
+        .expect("Failed initial run");
+    assert_eq!(out1.status.code(), Some(0));
+
+    // 2. Resume with --title "foo" --author "bar" must NOT falsely skip
+    let out2 = Command::new(&bin)
+        .arg(&in_file)
+        .arg("-o")
+        .arg(&out_pdf)
+        .arg("--resume")
+        .arg("--title")
+        .arg("foo")
+        .arg("--author")
+        .arg("bar")
+        .output()
+        .expect("Failed second run");
+    assert_eq!(out2.status.code(), Some(0));
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        !stderr2.contains("up-to-date"),
+        "Distinct metadata fields must never collide in resume fingerprint"
+    );
+
+    // 3. Tamper mid-file bytes while keeping %PDF- header and %%EOF trailer -> must re-convert
+    let mut pdf_bytes = fs::read(&out_pdf).unwrap();
+    let mid = pdf_bytes.len() / 2;
+    pdf_bytes[mid] ^= 0xFF;
+    fs::write(&out_pdf, &pdf_bytes).unwrap();
+
+    let out3 = Command::new(&bin)
+        .arg(&in_file)
+        .arg("-o")
+        .arg(&out_pdf)
+        .arg("--resume")
+        .arg("--title")
+        .arg("foo")
+        .arg("--author")
+        .arg("bar")
+        .output()
+        .expect("Failed third run");
+    assert_eq!(out3.status.code(), Some(0));
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(
+        !stderr3.contains("up-to-date"),
+        "Mid-file tampered PDF must not be skipped under --resume"
+    );
+    assert_ne!(
+        fs::read(&out_pdf).unwrap(),
+        pdf_bytes,
+        "Re-conversion must overwrite tampered PDF"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1,3 +1,5 @@
+// Modified by WorDF: made font index cache persistence atomic and filtered TSV control characters.
+
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -97,6 +99,10 @@ pub(super) fn load_cache() -> FontCache {
     fc
 }
 
+fn has_tsv_control_chars(s: &str) -> bool {
+    s.contains(['\t', '\n', '\r'])
+}
+
 pub(super) fn save_cache(cache: &FontCache) {
     let Some(path) = cache_path() else {
         return;
@@ -107,14 +113,24 @@ pub(super) fn save_cache(cache: &FontCache) {
     let mut out = String::from(CACHE_VERSION);
     out.push('\n');
     for (dir_path, mtime) in &cache.dir_mtimes {
-        let _ = writeln!(out, "D\t{}\t{mtime}", dir_path.to_string_lossy());
+        let dir_str = dir_path.to_string_lossy();
+        if has_tsv_control_chars(&dir_str) {
+            continue;
+        }
+        let _ = writeln!(out, "D\t{dir_str}\t{mtime}");
     }
     for (file_path, cached) in &cache.files {
         let path_str = file_path.to_string_lossy();
+        if has_tsv_control_chars(&path_str) {
+            continue;
+        }
         if cached.faces.is_empty() {
             let _ = writeln!(out, "F\t{path_str}\t-");
         } else {
             for face in &cached.faces {
+                if has_tsv_control_chars(&face.family) {
+                    continue;
+                }
                 let _ = writeln!(
                     out,
                     "F\t{path_str}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -128,7 +144,14 @@ pub(super) fn save_cache(cache: &FontCache) {
             }
         }
     }
-    let _ = fs::write(&path, out);
+    let tmp_name = format!(".font-index.{}.tmp", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+    if fs::write(&tmp_path, out).is_ok() && fs::rename(&tmp_path, &path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
 }
 
 pub(super) fn dir_mtime(path: &Path) -> i64 {

@@ -1,7 +1,6 @@
 //! Batch JSON execution report staging and atomic commit.
 //! License: GPL-3.0-or-later
 
-use std::io::Write;
 use std::path::Path;
 
 use wordf::report::{format_batch_report_json, BatchItemReport, BatchReportData};
@@ -9,7 +8,7 @@ use wordf::transaction::{atomic_commit_rename, create_exclusive_temp_file};
 
 use crate::cli::args::TOOL_VERSION;
 
-use super::{BatchConfig, BatchSummary};
+use super::BatchSummary;
 
 /// Stage, write and atomically commit the batch JSON report.
 ///
@@ -17,7 +16,7 @@ use super::{BatchConfig, BatchSummary};
 /// (README contract) unless nothing was ever committed (then exit 4).
 pub(super) fn commit_batch_report(
     rep_path: &Path,
-    config: &BatchConfig,
+    allow_rep_overwrite: bool,
     summary: &BatchSummary,
     mut items: Vec<BatchItemReport>,
 ) -> Result<(), i32> {
@@ -49,7 +48,7 @@ pub(super) fn commit_batch_report(
         }
     };
 
-    if let Err(e) = rep_guard.file.write_all(report_json_str.as_bytes()) {
+    if let Err(e) = rep_guard.write_all_and_sync(report_json_str.as_bytes()) {
         rep_guard.cleanup();
         eprintln!(
             "output.report_commit_failed: Failed to write batch report JSON {:?}: {}. PDF outputs committed: {}.",
@@ -57,16 +56,7 @@ pub(super) fn commit_batch_report(
         );
         return Err(report_fail_code);
     }
-    if let Err(e) = rep_guard.file.flush() {
-        rep_guard.cleanup();
-        eprintln!(
-            "output.report_commit_failed: Failed to flush batch report JSON {:?}: {}. PDF outputs committed: {}.",
-            rep_path, e, committed_any
-        );
-        return Err(report_fail_code);
-    }
 
-    let allow_rep_overwrite = config.overwrite || config.resume;
     if let Err(e) = atomic_commit_rename(&rep_guard.path, rep_path, allow_rep_overwrite) {
         rep_guard.cleanup();
         eprintln!(

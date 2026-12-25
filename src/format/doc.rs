@@ -1,7 +1,8 @@
 //! Microsoft Word 97-2003 Binary DOC (Compound File Binary) pre-flight validation.
 //! License: GPL-3.0-or-later
 
-use std::io::{Cursor, Read};
+use std::io::{Cursor, ErrorKind, Read};
+use std::path::Path;
 
 use crate::{ConversionError, ConversionErrorKind};
 
@@ -16,7 +17,9 @@ pub fn validate_doc_package(bytes: &[u8]) -> Result<(), ConversionError> {
         message: format!("Corrupted Compound File Binary (CFB/OLE): {}", e),
     })?;
 
-    let mut stream_count = 0;
+    let mut stream_count = 0usize;
+    let mut total_stream_bytes: u64 = 0;
+    let max_total_bytes = crate::format::MAX_INPUT_BYTES as u64;
     let mut has_word_document = false;
     let mut has_encrypted_stream = false;
 
@@ -32,11 +35,42 @@ pub fn validate_doc_package(bytes: &[u8]) -> Result<(), ConversionError> {
             });
         }
         if entry.is_stream() {
-            let name = entry.name();
-            if name == "WordDocument" {
+            let path = entry.path();
+            if path == Path::new("/WordDocument") {
                 has_word_document = true;
-            } else if name == "EncryptedPackage" || name == "EncryptionInfo" {
+            } else if path == Path::new("/EncryptedPackage") || path == Path::new("/EncryptionInfo")
+            {
                 has_encrypted_stream = true;
+            }
+
+            let len = entry.len();
+            if len > MAX_DOC_STREAM_BYTES {
+                return Err(ConversionError {
+                    kind: ConversionErrorKind::ResourceLimit,
+                    message: format!(
+                        "DOC CFB stream '{}' length {} bytes exceeds limit of {} bytes (64 MiB)",
+                        path.display(),
+                        len,
+                        MAX_DOC_STREAM_BYTES
+                    ),
+                });
+            }
+
+            total_stream_bytes =
+                total_stream_bytes
+                    .checked_add(len)
+                    .ok_or_else(|| ConversionError {
+                        kind: ConversionErrorKind::ResourceLimit,
+                        message: "DOC CFB cumulative stream size overflow".to_string(),
+                    })?;
+            if total_stream_bytes > max_total_bytes {
+                return Err(ConversionError {
+                    kind: ConversionErrorKind::ResourceLimit,
+                    message: format!(
+                        "DOC CFB cumulative stream size {} bytes exceeds limit of {} bytes (128 MiB)",
+                        total_stream_bytes, max_total_bytes
+                    ),
+                });
             }
         }
     }
@@ -75,7 +109,20 @@ pub fn validate_doc_package(bytes: &[u8]) -> Result<(), ConversionError> {
     }
 
     let mut fib_header = [0u8; 32];
-    let read_len = stream.read(&mut fib_header).unwrap_or(0);
+    let mut read_len = 0usize;
+    while read_len < fib_header.len() {
+        match stream.read(&mut fib_header[read_len..]) {
+            Ok(0) => break,
+            Ok(n) => read_len += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(ConversionError {
+                    kind: ConversionErrorKind::CorruptInput,
+                    message: format!("Failed to read WordDocument stream header: {}", e),
+                });
+            }
+        }
+    }
     if read_len < 16 {
         return Err(ConversionError {
             kind: ConversionErrorKind::CorruptInput,

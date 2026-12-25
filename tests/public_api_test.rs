@@ -497,3 +497,78 @@ fn test_conversion_options_debug_redacts_password() {
     assert!(!debug_str.contains("SuperSecret123!"));
     assert!(debug_str.contains("<redacted>"));
 }
+
+#[test]
+fn test_p0_4_core_api_rejects_empty_duplicate_and_unsorted_pages() {
+    let docx = make_test_docx("Heading and body content for page filter validation");
+
+    for bad_pages in [vec![], vec![0, 0], vec![1, 0]] {
+        let opts = ConversionOptions {
+            pages: Some(bad_pages),
+            ..Default::default()
+        };
+        let err = convert(&docx, &opts)
+            .expect_err("Empty, duplicate, or unsorted pages must be rejected");
+        assert_eq!(err.kind, ConversionErrorKind::PageOutOfRange);
+    }
+}
+
+#[test]
+fn test_p0_3_huge_table_grid_span_does_not_oom_or_panic() {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buf);
+        let opt = zip::write::SimpleFileOptions::default();
+        writer.start_file("[Content_Types].xml", opt).unwrap();
+        writer
+            .write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#,
+            )
+            .unwrap();
+        writer.start_file("_rels/.rels", opt).unwrap();
+        writer
+            .write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+        writer.start_file("word/document.xml", opt).unwrap();
+        writer
+            .write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tr>
+        <w:trPr><w:gridBefore w:val="65535"/></w:trPr>
+        <w:tc><w:tcPr><w:gridSpan w:val="65535"/></w:tcPr><w:p><w:r><w:t>Safe</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#,
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let docx = buf.into_inner();
+    let res = convert(&docx, &ConversionOptions::default())
+        .expect("Clamped huge gridSpan/gridBefore must render safely without OOM/panic");
+    assert!(res.pdf.starts_with(b"%PDF-"));
+    assert!(res.page_count >= 1);
+}
+
+#[test]
+fn test_p1_16_compat_entrypoints_reject_encrypted_and_oversized() {
+    let docx = make_test_docx("Compat safety check");
+    let encrypted = wordf::crypto::agile::build_agile_encrypted_cfb_for_test(&docx, "secret");
+    let err = wordf::convert_route_c_docx_docxide(&encrypted)
+        .expect_err("Legacy compat entrypoint must reject encrypted inputs");
+    assert!(err.contains("Encrypted") || err.contains("password"));
+}

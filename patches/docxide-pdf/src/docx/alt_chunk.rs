@@ -1,3 +1,5 @@
+// Modified by WorDF: bounded HTML altChunk table colspan and column counts to prevent OOM.
+
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 
@@ -609,9 +611,12 @@ fn is_table_cell(n: &roxmltree::Node) -> bool {
     n.is_element() && matches!(n.tag_name().name(), "td" | "th")
 }
 
+const MAX_TABLE_COLS: usize = 1_024;
+
 fn cell_colspan(td: &roxmltree::Node) -> usize {
     td.attribute("colspan")
         .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.clamp(1, MAX_TABLE_COLS))
         .unwrap_or(1)
 }
 
@@ -651,14 +656,17 @@ fn convert_table(
     let mut best_individual_cells = 0usize;
 
     for tds in &rows_tds {
-        let total_cols: usize = tds.iter().map(|td| cell_colspan(td)).sum();
-        max_cols = max_cols.max(total_cols);
+        let total_cols: usize = tds
+            .iter()
+            .fold(0usize, |acc, td| acc.saturating_add(cell_colspan(td)))
+            .min(MAX_TABLE_COLS);
+        max_cols = max_cols.max(total_cols).min(MAX_TABLE_COLS);
 
         let individual = tds.iter().filter(|td| cell_colspan(td) == 1).count();
         if individual > best_individual_cells {
             best_individual_cells = individual;
             col_widths = vec![72.0; max_cols.max(total_cols)];
-            let mut col_idx = 0;
+            let mut col_idx = 0usize;
             for td in tds {
                 let td_css = resolve_css(*td, css);
                 let colspan = cell_colspan(td);
@@ -670,12 +678,14 @@ fn convert_table(
                 } else {
                     let per_col = w_pt / colspan as f32;
                     for i in 0..colspan {
-                        if col_idx + i < col_widths.len() {
-                            col_widths[col_idx + i] = per_col;
+                        if let Some(pos) = col_idx.checked_add(i)
+                            && pos < col_widths.len()
+                        {
+                            col_widths[pos] = per_col;
                         }
                     }
                 }
-                col_idx += colspan;
+                col_idx = col_idx.saturating_add(colspan).min(MAX_TABLE_COLS);
             }
         }
     }

@@ -2,7 +2,10 @@
 //! License: GPL-3.0-or-later
 
 use super::*;
+use std::sync::Mutex;
 use wordf::font::extract_font_family_names;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn build_minimal_ttc(family_names: &[&str]) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -126,11 +129,12 @@ fn test_normalize_parent_dir_bare_filename() {
 
 #[test]
 fn test_inspect_fonts_with_bare_file() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_dir = std::env::temp_dir();
     let font_path = temp_dir.join("temp_wordf_test_font.ttf");
     fs::write(&font_path, b"dummy").unwrap();
 
-    let fonts = inspect_fonts(Some(&font_path.to_string_lossy().to_string())).unwrap();
+    let fonts = inspect_fonts(Some(&font_path)).unwrap();
     assert!(fonts.font_dir.is_some());
     let dir = fonts.font_dir.unwrap();
     assert!(
@@ -143,7 +147,8 @@ fn test_inspect_fonts_with_bare_file() {
 
 #[test]
 fn test_inspect_fonts_rejects_nonexistent_explicit_path() {
-    let fake_path = "nonexistent_font_path_xyz_12345.ttf".to_string();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fake_path = PathBuf::from("nonexistent_font_path_xyz_12345.ttf");
     let res = inspect_fonts(Some(&fake_path));
     assert_eq!(
         res.err(),
@@ -154,17 +159,18 @@ fn test_inspect_fonts_rejects_nonexistent_explicit_path() {
 
 #[test]
 fn test_font_path_overrides_preset_env() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_dir = std::env::temp_dir();
     let font_path = temp_dir.join("test_override_font.ttf");
     fs::write(&font_path, b"dummy").unwrap();
 
-    let old_env = env::var("DOCXIDE_FONTS").ok();
+    let old_env = env::var_os("DOCXIDE_FONTS");
     env::set_var("DOCXIDE_FONTS", "/preset/old/path");
 
-    let cli_font_arg = Some(font_path.to_string_lossy().to_string());
+    let cli_font_arg = Some(font_path.clone());
     let discovered = inspect_fonts(cli_font_arg.as_ref()).unwrap();
     if let Some(ref dir) = discovered.font_dir {
-        if cli_font_arg.is_some() || env::var("DOCXIDE_FONTS").is_err() {
+        if cli_font_arg.is_some() || env::var_os("DOCXIDE_FONTS").is_none() {
             env::set_var("DOCXIDE_FONTS", dir);
         }
     }

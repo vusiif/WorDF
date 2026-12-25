@@ -28,6 +28,14 @@ pub struct ReportData<'a> {
     pub fallback_used: bool,
 }
 
+pub(crate) fn sanitize_finite_f64(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
 pub fn escape_json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 16);
     for c in s.chars() {
@@ -116,8 +124,8 @@ pub fn format_schema_v1_json(data: &ReportData) -> String {
         data.pdf_bytes,
         data.pdf_page_count,
         warnings_json,
-        data.conversion_ms,
-        data.pre_report_ms,
+        sanitize_finite_f64(data.conversion_ms),
+        sanitize_finite_f64(data.pre_report_ms),
         escape_json_str(data.font_policy),
         if data.fallback_used { "true" } else { "false" }
     )

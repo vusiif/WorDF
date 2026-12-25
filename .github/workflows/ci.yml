@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -23,12 +26,18 @@ jobs:
           components: rustfmt, clippy
       - name: Check formatting
         run: cargo fmt --check
-      - name: Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Build binary
-        run: cargo build --bin wordf
-      - name: Run tests
-        run: cargo test --all-targets
+      - name: Clippy (default features, deny warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (no default features, deny warnings)
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      - name: Build binary (debug)
+        run: cargo build --locked --bin wordf
+      - name: Run tests (default features)
+        run: cargo test --locked --all-targets
+      - name: Run tests (no default features)
+        run: cargo test --locked --no-default-features --all-targets
+      - name: Build binary (release)
+        run: cargo build --release --locked --bin wordf
 
   audit:
     name: Security audit

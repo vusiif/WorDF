@@ -2,7 +2,7 @@
 //! License: GPL-3.0-or-later
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
@@ -121,31 +121,43 @@ impl TaskExecutor {
         bytes: &[u8],
         config: &TaskFileConfig<'_>,
     ) -> Result<TaskResult, TaskError> {
+        let decrypted_holder =
+            crate::crypto::decrypt_office_document(bytes, config.options.password.as_deref())
+                .map_err(TaskError::Conversion)?;
+        let effective_bytes = decrypted_holder.as_deref().unwrap_or(bytes);
+        Self::execute_effective_bytes_to_file(effective_bytes, config)
+    }
+
+    /// Execute a conversion task from already-decrypted (effective) document bytes,
+    /// avoiding redundant decryption when the caller has already verified/decrypted the payload.
+    pub fn execute_effective_bytes_to_file(
+        effective_bytes: &[u8],
+        config: &TaskFileConfig<'_>,
+    ) -> Result<TaskResult, TaskError> {
         let t_start = Instant::now();
 
         // 1. Execute conversion with timing
         let t_conv = Instant::now();
-        let mut output = convert(bytes, config.options).map_err(TaskError::Conversion)?;
+        let mut output = convert(effective_bytes, config.options).map_err(TaskError::Conversion)?;
         let conversion_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
 
-        // 2. Extension mismatch diagnostic
-        Self::append_extension_diagnostics(config.input_path, bytes, &mut output.warnings);
+        // 2. Extension mismatch diagnostic (inspected on post-decryption bytes)
+        Self::append_extension_diagnostics(
+            config.input_path,
+            effective_bytes,
+            &mut output.warnings,
+        );
 
         // 5. Strict quality gating
         if config.strict && !output.warnings.is_empty() {
             return Err(TaskError::StrictRejected(output.warnings));
         }
 
-        // 6. Two-phase exclusive temp file + atomic rename commit
+        // 6. Two-phase exclusive temp file + sync/close + atomic rename commit
         let mut pdf_guard = create_exclusive_temp_file(config.output_pdf_path, "pdf")
             .map_err(TaskError::TempFile)?;
 
-        if let Err(e) = pdf_guard.file.write_all(&output.pdf) {
-            pdf_guard.cleanup();
-            return Err(TaskError::IoWrite(e));
-        }
-
-        if let Err(e) = pdf_guard.file.flush() {
+        if let Err(e) = pdf_guard.write_all_and_sync(&output.pdf) {
             pdf_guard.cleanup();
             return Err(TaskError::IoWrite(e));
         }

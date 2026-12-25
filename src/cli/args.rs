@@ -3,7 +3,7 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use wordf::{ConversionErrorKind, InputFormat};
@@ -18,8 +18,8 @@ pub struct CliArgs {
     pub format: InputFormat,
     pub overwrite: bool,
     pub report_json: Option<PathBuf>,
-    pub font_path: Option<String>,
-    pub font_paths: Vec<String>,
+    pub font_path: Option<PathBuf>,
+    pub font_paths: Vec<PathBuf>,
     pub jobs: Option<usize>,
     pub recursive: bool,
     pub strict: bool,
@@ -142,17 +142,21 @@ pub fn parse_cli_args() -> Result<CliArgs, i32> {
                 return Err(2);
             }
             pwd_opts.raw = Some(args[i].to_string_lossy().to_string());
+            pwd_opts.flag_count += 1;
         } else if arg_str == "--password-prompt" {
             pwd_opts.prompt = true;
+            pwd_opts.flag_count += 1;
         } else if arg_str == "--password-file" {
             i += 1;
             if i >= args.len() {
                 eprintln!("Error: Missing argument for '--password-file'");
                 return Err(2);
             }
-            pwd_opts.file = Some(args[i].to_string_lossy().to_string());
+            pwd_opts.file = Some(PathBuf::from(&args[i]));
+            pwd_opts.flag_count += 1;
         } else if arg_str == "--password-stdin" {
             pwd_opts.stdin = true;
+            pwd_opts.flag_count += 1;
         } else if arg_str == "--password-env" {
             i += 1;
             if i >= args.len() {
@@ -160,6 +164,7 @@ pub fn parse_cli_args() -> Result<CliArgs, i32> {
                 return Err(2);
             }
             pwd_opts.env_var = Some(args[i].to_string_lossy().to_string());
+            pwd_opts.flag_count += 1;
         } else if arg_str == "--title" {
             i += 1;
             if i >= args.len() {
@@ -201,11 +206,19 @@ pub fn parse_cli_args() -> Result<CliArgs, i32> {
                 eprintln!("Error: Missing argument for '--font-path'");
                 return Err(2);
             }
-            let raw = args[i].to_string_lossy().to_string();
-            for part in raw.split(',') {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() {
-                    parsed.font_paths.push(trimmed.to_string());
+            match args[i].to_str() {
+                Some(s) if s.contains(',') => {
+                    for part in s.split(',') {
+                        let trimmed = part.trim();
+                        if !trimmed.is_empty() {
+                            parsed.font_paths.push(PathBuf::from(trimmed));
+                        }
+                    }
+                }
+                _ => {
+                    if !args[i].is_empty() {
+                        parsed.font_paths.push(PathBuf::from(&args[i]));
+                    }
                 }
             }
             if parsed.font_path.is_none() {
@@ -259,6 +272,13 @@ pub fn parse_cli_args() -> Result<CliArgs, i32> {
 
     if parsed.quiet && parsed.verbose {
         eprintln!("Error: Cannot specify both '--quiet' and '--verbose'.");
+        return Err(2);
+    }
+
+    if pwd_opts.stdin && parsed.input_path.as_deref() == Some(Path::new("-")) {
+        eprintln!(
+            "Error: Cannot use '--password-stdin' when reading document input from stdin ('-')."
+        );
         return Err(2);
     }
 

@@ -1,3 +1,5 @@
+// Modified by WorDF: wired extra registered fallback fonts and embedded CJK font fallbacks into font lookup and glyph rescue.
+
 mod cache;
 mod discovery;
 mod embed;
@@ -11,8 +13,8 @@ use pdf_writer::{Name, Pdf, Ref};
 
 use crate::model::{FontFamily, FontTable, Run};
 
+pub use discovery::{register_default_embedded_font, register_fallback_font_bytes};
 pub(crate) use encoding::{encode_as_gids, to_winansi_bytes};
-pub use discovery::register_default_embedded_font;
 
 /// Metrics extracted from a font file during embedding. Does not include font resolution
 /// metadata (path, face index, synthetic bold) which is tracked separately.
@@ -211,8 +213,19 @@ pub(crate) fn font_file(name: &str, embedded: &EmbeddedFonts) -> Option<(Vec<u8>
     if let Some(data) = embedded.get(&(name.to_lowercase(), false, false)) {
         return Some((data.clone(), 0));
     }
-    let (path, index, ..) = discovery::find_font_file(name, false, false)?;
-    Some((std::fs::read(path).ok()?, index))
+    if let Some((path, index, ..)) = discovery::find_font_file(name, false, false) {
+        return Some((std::fs::read(path).ok()?, index));
+    }
+    if let Some(data) = discovery::find_extra_embedded_font(name) {
+        return Some(((*data).clone(), 0));
+    }
+    if let Some((names, data)) = discovery::get_default_embedded_font() {
+        let lower = name.to_lowercase();
+        if names.iter().any(|n| n.to_lowercase() == lower) {
+            return Some((data.to_vec(), 0));
+        }
+    }
+    None
 }
 
 pub(crate) fn primary_font_name(name: &str) -> &str {
@@ -311,18 +324,29 @@ fn try_font(
         match discovery::find_font_file(candidate, bold, italic) {
             Some(res) => res,
             None => {
+                if let Some(data) = discovery::find_extra_embedded_font(candidate)
+                    && let Some(metrics) = embed(&data, 0)
+                {
+                    return Some(ResolvedFont {
+                        metrics,
+                        synthetic_bold: bold,
+                        synthetic_italic: italic,
+                        font_path: None,
+                        face_index: 0,
+                    });
+                }
                 if let Some((names, data)) = discovery::get_default_embedded_font() {
                     let cand_lower = candidate.to_lowercase();
-                    if names.iter().any(|n| n.to_lowercase() == cand_lower) {
-                        if let Some(metrics) = embed(data, 0) {
-                            return Some(ResolvedFont {
-                                metrics,
-                                synthetic_bold: bold,
-                                synthetic_italic: italic,
-                                font_path: None,
-                                face_index: 0,
-                            });
-                        }
+                    if names.iter().any(|n| n.to_lowercase() == cand_lower)
+                        && let Some(metrics) = embed(data, 0)
+                    {
+                        return Some(ResolvedFont {
+                            metrics,
+                            synthetic_bold: bold,
+                            synthetic_italic: italic,
+                            font_path: None,
+                            face_index: 0,
+                        });
                     }
                 }
                 return None;
@@ -698,26 +722,35 @@ fn cjk_fallback_fonts(script: CjkScript, serif: bool) -> &'static [&'static str]
 
 /// How many of `chars` the named font has glyphs for; 0 when it is not installed.
 fn glyph_coverage(name: &str, chars: &HashSet<char>) -> usize {
-    if let Some((path, face_index, ..)) = discovery::find_font_file(name, false, false) {
-        if let Some(cov) = discovery::probe_face(&path, face_index, |face| {
+    if let Some((path, face_index, ..)) = discovery::find_font_file(name, false, false)
+        && let Some(cov) = discovery::probe_face(&path, face_index, |face| {
             chars
                 .iter()
                 .filter(|&&c| face.glyph_index(c).is_some())
                 .count()
-        }) {
-            return cov;
-        }
+        })
+    {
+        return cov;
+    }
+
+    if let Some(data) = discovery::find_extra_embedded_font(name)
+        && let Ok(face) = ttf_parser::Face::parse(&data, 0)
+    {
+        return chars
+            .iter()
+            .filter(|&&c| face.glyph_index(c).is_some())
+            .count();
     }
 
     if let Some((names, data)) = discovery::get_default_embedded_font() {
         let name_lower = name.to_lowercase();
-        if names.iter().any(|n| n.to_lowercase() == name_lower) {
-            if let Ok(face) = ttf_parser::Face::parse(data, 0) {
-                return chars
-                    .iter()
-                    .filter(|&&c| face.glyph_index(c).is_some())
-                    .count();
-            }
+        if names.iter().any(|n| n.to_lowercase() == name_lower)
+            && let Ok(face) = ttf_parser::Face::parse(data, 0)
+        {
+            return chars
+                .iter()
+                .filter(|&&c| face.glyph_index(c).is_some())
+                .count();
         }
     }
 
@@ -734,12 +767,14 @@ pub(crate) fn rescue_fonts(missing: &HashSet<char>) -> String {
     let has_cjk = missing
         .iter()
         .any(|&ch| crate::docx::is_east_asian_char(ch));
+    let extra_names = discovery::extra_embedded_font_primary_names();
     let mut candidates: Vec<&str> = Vec::new();
     if has_cjk || script != CjkScript::Unknown {
         // Hangul/kana gaps take the sans default (맑은 고딕 / MS Gothic); Han-only
         // gaps lead with MS Mincho, see `cjk_fallback_fonts`.
         candidates.extend(cjk_fallback_fonts(script, script == CjkScript::Unknown));
     }
+    candidates.extend(extra_names.iter().map(String::as_str));
     // Symbols (☑, □, ✓) are not CJK: Word draws them from the linked symbol
     // face, so give them their own candidates instead of the Han list.
     candidates.extend(SYMBOL_FALLBACK_FONTS);
@@ -857,7 +892,11 @@ pub(crate) fn register_font(
             if !needs_cjk {
                 return None;
             }
-            try_list("CJK fallback", cjk_fonts, &mut try_candidate)
+            try_list("CJK fallback", cjk_fonts, &mut try_candidate).or_else(|| {
+                let extra_names = discovery::extra_embedded_font_primary_names();
+                let extra_refs: Vec<&str> = extra_names.iter().map(String::as_str).collect();
+                try_list("registered fallback", &extra_refs, &mut try_candidate)
+            })
         })
         .or_else(|| {
             // DrawingML text (SmartArt) with no fontTable entry keeps the last
@@ -875,7 +914,21 @@ pub(crate) fn register_font(
         // A real font before the standard-14 Helvetica, which is neither
         // embedded nor ToUnicode-mapped (PDF/UA 7.21.4.1). Word gives an
         // unknown font Arial: case60's SmartArt "Futura Medium" embeds ArialMT.
-        .or_else(|| try_list("last resort", LAST_RESORT_FONTS, &mut try_candidate));
+        .or_else(|| try_list("last resort", LAST_RESORT_FONTS, &mut try_candidate))
+        .or_else(|| {
+            let extra_names = discovery::extra_embedded_font_primary_names();
+            let extra_refs: Vec<&str> = extra_names.iter().map(String::as_str).collect();
+            try_list("registered fallback", &extra_refs, &mut try_candidate)
+        })
+        .or_else(|| {
+            let (names, _) = discovery::get_default_embedded_font()?;
+            let first = names.first()?;
+            try_list(
+                "default embedded fallback",
+                &[first.as_str()],
+                &mut try_candidate,
+            )
+        });
 
     // Every char the resolved font lacks, not just CJK: Word's font linking
     // rescues any missing glyph per character, and a CJK face can lack a

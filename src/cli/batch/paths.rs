@@ -2,11 +2,14 @@
 //! License: GPL-3.0-or-later
 
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use wordf::transaction::{check_future_target_alias, is_dir_case_insensitive, is_same_file};
+use wordf::transaction::{
+    check_future_target_alias, collision_key, is_dir_case_insensitive, is_same_file,
+    resume_sidecar_path, CollisionKey,
+};
 
 pub const MAX_BATCH_WORKERS: usize = 16;
 
@@ -63,6 +66,9 @@ pub fn discover_word_documents_ext(
                 }
                 continue;
             }
+            if !file_type.is_file() {
+                continue;
+            }
 
             let file_name = match path.file_name() {
                 Some(n) => n,
@@ -90,8 +96,20 @@ pub fn discover_word_documents_ext(
     Ok(files)
 }
 
+fn nearest_existing_dir(path: &Path, fallback: &Path) -> PathBuf {
+    let mut cur = path.parent();
+    while let Some(p) = cur {
+        if !p.as_os_str().is_empty() && p.is_dir() {
+            return p.to_path_buf();
+        }
+        cur = p.parent();
+    }
+    fallback.to_path_buf()
+}
+
 /// Builds and validates the complete batch plan, checking for alias collisions between
-/// input documents, output PDF targets, and the optional JSON report target before execution.
+/// input documents, output PDF targets, resume fingerprint sidecars, and the optional
+/// JSON report target before execution.
 pub fn create_and_validate_batch_plan(
     input_dir: &Path,
     output_dir: &Path,
@@ -115,8 +133,8 @@ pub fn create_and_validate_batch_plan(
         }
     }
 
-    let case_insensitive = is_dir_case_insensitive(output_dir);
-    let mut target_map: HashMap<OsString, PathBuf> = HashMap::new();
+    let mut dir_case_cache: HashMap<PathBuf, bool> = HashMap::new();
+    let mut target_map: HashMap<(PathBuf, CollisionKey), PathBuf> = HashMap::new();
     let mut items = Vec::with_capacity(files.len());
 
     for in_path in files {
@@ -127,27 +145,19 @@ pub fn create_and_validate_batch_plan(
                 return Err(2);
             }
         };
+        let sidecar = resume_sidecar_path(&target);
 
-        let target_key: OsString = if case_insensitive {
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::{OsStrExt, OsStringExt};
-                OsString::from_vec(
-                    target
-                        .as_os_str()
-                        .as_bytes()
-                        .iter()
-                        .map(|b| b.to_ascii_lowercase())
-                        .collect(),
-                )
-            }
-            #[cfg(not(unix))]
-            {
-                target.to_string_lossy().to_ascii_lowercase().into()
-            }
-        } else {
-            target.as_os_str().to_os_string()
-        };
+        let probe_dir = nearest_existing_dir(&target, output_dir);
+        let canon_probe = fs::canonicalize(&probe_dir).unwrap_or_else(|_| probe_dir.clone());
+        let case_insensitive = *dir_case_cache
+            .entry(canon_probe.clone())
+            .or_insert_with(|| is_dir_case_insensitive(&canon_probe));
+
+        let rel_target = target.strip_prefix(&probe_dir).unwrap_or(&target);
+        let target_key = (
+            canon_probe.clone(),
+            collision_key(rel_target.as_os_str(), case_insensitive),
+        );
 
         if let Some(prev) = target_map.insert(target_key, in_path.clone()) {
             eprintln!(
@@ -155,6 +165,40 @@ pub fn create_and_validate_batch_plan(
                 prev, in_path, target
             );
             return Err(2);
+        }
+
+        let rel_sidecar = sidecar.strip_prefix(&probe_dir).unwrap_or(&sidecar);
+        let sidecar_key = (
+            canon_probe,
+            collision_key(rel_sidecar.as_os_str(), case_insensitive),
+        );
+
+        if let Some(prev) = target_map.insert(sidecar_key, in_path.clone()) {
+            eprintln!(
+                "Error: Resume sidecar collision detected between {:?} and {:?} (both map to {:?})",
+                prev, in_path, sidecar
+            );
+            return Err(2);
+        }
+
+        // Sidecar physical alias checks against inputs and output PDF
+        if fs::metadata(&sidecar).is_ok() {
+            if is_same_file(&target, &sidecar) {
+                eprintln!(
+                    "Error: Resume sidecar {:?} points to the same file entity as PDF output {:?}.",
+                    sidecar, target
+                );
+                return Err(2);
+            }
+            for f in files {
+                if is_same_file(f, &sidecar) {
+                    eprintln!(
+                        "Error: Resume sidecar {:?} points to the same file entity as input document {:?}.",
+                        sidecar, f
+                    );
+                    return Err(2);
+                }
+            }
         }
 
         if let Some(rep_path) = report_json {
@@ -176,6 +220,38 @@ pub fn create_and_validate_batch_plan(
             }
             if target.parent().is_some_and(|p| p.exists()) {
                 check_future_target_alias(&target, rep_path, "PDF output", "JSON report")?;
+            }
+
+            if fs::metadata(rep_path).is_ok()
+                && fs::metadata(&sidecar).is_ok()
+                && is_same_file(&sidecar, rep_path)
+            {
+                eprintln!(
+                    "Error: Target alias collision between resume sidecar {:?} and JSON report {:?}.",
+                    sidecar, rep_path
+                );
+                return Err(2);
+            }
+            if sidecar.parent().is_some_and(|p| p.exists()) {
+                check_future_target_alias(&sidecar, rep_path, "resume sidecar", "JSON report")?;
+            }
+        }
+
+        // Reject any pre-existing symlink or directory at the sidecar path
+        if let Ok(m) = fs::symlink_metadata(&sidecar) {
+            if m.is_symlink() {
+                eprintln!(
+                    "Error: Refusing to use symlink {:?} for resume sidecar.",
+                    sidecar
+                );
+                return Err(4);
+            }
+            if m.is_dir() {
+                eprintln!(
+                    "Error: Resume sidecar path {:?} is an existing directory, not a file.",
+                    sidecar
+                );
+                return Err(4);
             }
         }
 

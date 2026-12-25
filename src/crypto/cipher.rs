@@ -15,15 +15,11 @@ pub enum HashAlgorithm {
 
 impl HashAlgorithm {
     pub fn parse(s: &str) -> Option<Self> {
-        let upper = s.to_ascii_uppercase();
-        if upper.contains("SHA512") {
-            Some(Self::Sha512)
-        } else if upper.contains("SHA256") {
-            Some(Self::Sha256)
-        } else if upper.contains("SHA1") {
-            Some(Self::Sha1)
-        } else {
-            None
+        match s.to_ascii_uppercase().as_str() {
+            "SHA512" | "SHA-512" => Some(Self::Sha512),
+            "SHA256" | "SHA-256" => Some(Self::Sha256),
+            "SHA1" | "SHA-1" => Some(Self::Sha1),
+            _ => None,
         }
     }
 
@@ -47,6 +43,31 @@ impl HashAlgorithm {
         }
     }
 
+    fn digest_two(&self, first: &[u8], second: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; self.digest_size()];
+        match self {
+            Self::Sha512 => {
+                let mut hasher = sha2::Sha512::new();
+                Sha2Digest::update(&mut hasher, first);
+                Sha2Digest::update(&mut hasher, second);
+                out.copy_from_slice(&Sha2Digest::finalize(hasher));
+            }
+            Self::Sha256 => {
+                let mut hasher = sha2::Sha256::new();
+                Sha2Digest::update(&mut hasher, first);
+                Sha2Digest::update(&mut hasher, second);
+                out.copy_from_slice(&Sha2Digest::finalize(hasher));
+            }
+            Self::Sha1 => {
+                let mut hasher = sha1::Sha1::new();
+                Digest::update(&mut hasher, first);
+                Digest::update(&mut hasher, second);
+                out.copy_from_slice(&Digest::finalize(hasher));
+            }
+        }
+        out
+    }
+
     pub fn digest(&self, data: &[u8]) -> Vec<u8> {
         let mut out = vec![0u8; self.digest_size()];
         self.digest_into(data, &mut out);
@@ -68,7 +89,7 @@ impl HashAlgorithm {
         }
     }
 
-    /// RFC 2104 standard HMAC computation.
+    /// RFC 2104 standard HMAC computation (streaming without copying payload).
     pub fn hmac(&self, key: &[u8], data: &[u8]) -> Vec<u8> {
         let block_len = self.block_size();
         let mut k = if key.len() > block_len {
@@ -80,21 +101,20 @@ impl HashAlgorithm {
 
         let mut i_key_pad = vec![0x36u8; block_len];
         let mut o_key_pad = vec![0x5cu8; block_len];
-        for i in 0..block_len {
-            i_key_pad[i] ^= k[i];
-            o_key_pad[i] ^= k[i];
+        for ((ip, op), &kb) in i_key_pad.iter_mut().zip(o_key_pad.iter_mut()).zip(k.iter()) {
+            *ip ^= kb;
+            *op ^= kb;
         }
-        k.fill(0);
+        crate::crypto::agile::kdf::zeroize_slice(&mut k);
 
-        let mut inner_input = Vec::with_capacity(block_len + data.len());
-        inner_input.extend_from_slice(&i_key_pad);
-        inner_input.extend_from_slice(data);
-        let inner_hash = self.digest(&inner_input);
+        let mut inner_hash = self.digest_two(&i_key_pad, data);
+        crate::crypto::agile::kdf::zeroize_slice(&mut i_key_pad);
 
-        let mut outer_input = Vec::with_capacity(block_len + inner_hash.len());
-        outer_input.extend_from_slice(&o_key_pad);
-        outer_input.extend_from_slice(&inner_hash);
-        self.digest(&outer_input)
+        let outer_hash = self.digest_two(&o_key_pad, &inner_hash);
+        crate::crypto::agile::kdf::zeroize_slice(&mut o_key_pad);
+        crate::crypto::agile::kdf::zeroize_slice(&mut inner_hash);
+
+        outer_hash
     }
 }
 
@@ -258,5 +278,19 @@ mod tests {
             0x8c, 0x8e, 0xf1, 0x46, 0xbe, 0x00,
         ];
         assert_eq!(hmac.as_slice(), &expected);
+    }
+
+    #[test]
+    fn test_hash_algorithm_parse_exact() {
+        assert_eq!(HashAlgorithm::parse("SHA512"), Some(HashAlgorithm::Sha512));
+        assert_eq!(HashAlgorithm::parse("sha-512"), Some(HashAlgorithm::Sha512));
+        assert_eq!(HashAlgorithm::parse("SHA256"), Some(HashAlgorithm::Sha256));
+        assert_eq!(HashAlgorithm::parse("SHA-256"), Some(HashAlgorithm::Sha256));
+        assert_eq!(HashAlgorithm::parse("SHA1"), Some(HashAlgorithm::Sha1));
+        assert_eq!(HashAlgorithm::parse("sha-1"), Some(HashAlgorithm::Sha1));
+        assert_eq!(HashAlgorithm::parse("SHA512_BAD"), None);
+        assert_eq!(HashAlgorithm::parse("MYSHA256"), None);
+        assert_eq!(HashAlgorithm::parse("SHA128"), None);
+        assert_eq!(HashAlgorithm::parse("MD5"), None);
     }
 }

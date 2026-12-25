@@ -1,12 +1,26 @@
 # Cargo audit policy for WorDF
 #
-# The advisories below apply strictly to `zip` filesystem extraction methods
-# (`ZipArchive::extract` and `ZipStreamReader::extract`), symlink creation, or
-# unused compression/encryption schemes (AES, shrink, reduce, implode).
+# Owner: WorDF maintainers
+# Review / Expiry Date: 2027-03-31
+# Remediation Tracking: Upgrade `zip` across both `wordf` and vendored
+#   `patches/docxide-pdf` to `zip >= 9.0.5` once upstream/patch compatibility
+#   is verified.
 #
-# WorDF operates strictly in-memory using `ZipArchive::by_name` and `ZipWriter::start_file`,
-# with `default-features = false, features = ["deflate"]`. None of the vulnerable code
-# paths are reachable.
+# Scope & Reachability:
+#   The advisories below apply strictly to `zip` filesystem extraction methods
+#   (`ZipArchive::extract` and `ZipStreamReader::extract`), symlink creation, or
+#   unused compression/encryption schemes (AES, shrink, reduce, implode).
+#
+#   WorDF operates strictly in-memory using `ZipArchive::by_name` and
+#   `ZipWriter::start_file`, with `default-features = false, features = ["deflate"]`.
+#   None of the vulnerable code paths are reachable.
+#
+# Dual-Version Caveat (RUSTSEC-2026-0548):
+#   `Cargo.lock` currently resolves two `zip` major versions (`zip 2.x` via root
+#   `wordf` and `zip 8.x` via vendored `patches/docxide-pdf`). `RUSTSEC-2026-0548`
+#   and the sibling advisories must be re-audited across BOTH `zip` crates whenever
+#   either dependency is bumped; removing this ignore requires upgrading all
+#   workspace/patched `zip` instances to `>= 9.0.5`.
 
 [advisories]
 ignore = [

@@ -14,30 +14,36 @@ pub const VT_LPSTR: u32 = 30;
 pub const VT_LPWSTR: u32 = 31;
 
 fn parse_property_string(data: &[u8], prop_offset: usize) -> Option<String> {
-    if prop_offset + 8 > data.len() {
+    let hdr_end = prop_offset.checked_add(8)?;
+    if hdr_end > data.len() {
         return None;
     }
     let vt = u32::from_le_bytes(data[prop_offset..prop_offset + 4].try_into().ok()?);
-    let str_offset = prop_offset + 4;
+    let str_offset = prop_offset.checked_add(4)?;
+    let val_start = str_offset.checked_add(4)?;
 
     if vt == VT_LPSTR {
-        let len = u32::from_le_bytes(data[str_offset..str_offset + 4].try_into().ok()?) as usize;
-        let val_start = str_offset + 4;
-        let val_end = (val_start + len).min(data.len());
+        let len = usize::try_from(u32::from_le_bytes(
+            data[str_offset..val_start].try_into().ok()?,
+        ))
+        .ok()?;
+        let val_end = val_start.checked_add(len)?.min(data.len());
         if val_start < val_end {
-            let mut slice = &data[val_start..val_end];
-            if slice.ends_with(b"\0") {
-                slice = &slice[..slice.len() - 1];
+            let slice = &data[val_start..val_end];
+            let decoded = String::from_utf8(slice.to_vec())
+                .unwrap_or_else(|_| String::from_utf8_lossy(slice).into_owned());
+            let trimmed = decoded.trim_end_matches('\0');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
-            return Some(
-                String::from_utf8(slice.to_vec())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(slice).to_string()),
-            );
         }
     } else if vt == VT_LPWSTR {
-        let cch = u32::from_le_bytes(data[str_offset..str_offset + 4].try_into().ok()?) as usize;
-        let val_start = str_offset + 4;
-        let val_end = (val_start + cch * 2).min(data.len());
+        let cch = usize::try_from(u32::from_le_bytes(
+            data[str_offset..val_start].try_into().ok()?,
+        ))
+        .ok()?;
+        let byte_len = cch.checked_mul(2)?;
+        let val_end = val_start.checked_add(byte_len)?.min(data.len());
         if val_start < val_end {
             let u16_slice: Vec<u16> = data[val_start..val_end]
                 .as_chunks::<2>()
@@ -45,11 +51,11 @@ fn parse_property_string(data: &[u8], prop_offset: usize) -> Option<String> {
                 .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
-            let mut s = String::from_utf16_lossy(&u16_slice);
-            if s.ends_with('\0') {
-                s.pop();
+            let decoded = String::from_utf16_lossy(&u16_slice);
+            let trimmed = decoded.trim_end_matches('\0');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
-            return Some(s);
         }
     }
 
@@ -97,18 +103,34 @@ pub fn extract_doc_metadata(bytes: &[u8]) -> DocumentMetadata {
         return DocumentMetadata::default();
     }
 
-    let sec_offset = u32::from_le_bytes(stream_data[44..48].try_into().unwrap_or([0; 4])) as usize;
-    if sec_offset + 8 > stream_data.len() {
+    let Ok(sec_offset) = usize::try_from(u32::from_le_bytes(
+        stream_data[44..48].try_into().unwrap_or([0; 4]),
+    )) else {
+        return DocumentMetadata::default();
+    };
+    let Some(sec_hdr_end) = sec_offset.checked_add(8) else {
+        return DocumentMetadata::default();
+    };
+    if sec_hdr_end > stream_data.len() {
         return DocumentMetadata::default();
     }
 
     let sec_data = &stream_data[sec_offset..];
-    let prop_count = u32::from_le_bytes(sec_data[4..8].try_into().unwrap_or([0; 4])) as usize;
+    let Ok(prop_count) = usize::try_from(u32::from_le_bytes(
+        sec_data[4..8].try_into().unwrap_or([0; 4]),
+    )) else {
+        return DocumentMetadata::default();
+    };
 
     let mut metadata = DocumentMetadata::default();
     for i in 0..prop_count {
-        let entry_offset = 8 + i * 8;
-        if entry_offset + 8 > sec_data.len() {
+        let Some(entry_offset) = i.checked_mul(8).and_then(|o| o.checked_add(8)) else {
+            break;
+        };
+        let Some(entry_end) = entry_offset.checked_add(8) else {
+            break;
+        };
+        if entry_end > sec_data.len() {
             break;
         }
         let prop_id = u32::from_le_bytes(
@@ -116,11 +138,13 @@ pub fn extract_doc_metadata(bytes: &[u8]) -> DocumentMetadata {
                 .try_into()
                 .unwrap_or([0; 4]),
         );
-        let prop_rel_offset = u32::from_le_bytes(
+        let Ok(prop_rel_offset) = usize::try_from(u32::from_le_bytes(
             sec_data[entry_offset + 4..entry_offset + 8]
                 .try_into()
                 .unwrap_or([0; 4]),
-        ) as usize;
+        )) else {
+            continue;
+        };
 
         let val_opt = parse_property_string(sec_data, prop_rel_offset);
         match prop_id {

@@ -1,7 +1,7 @@
 //! Batch conversion JSON report generation.
 //! License: GPL-3.0-or-later
 
-use super::escape_json_str;
+use super::{escape_json_str, sanitize_finite_f64};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchItemReport {
@@ -45,7 +45,10 @@ pub fn format_batch_report_json(data: &BatchReportData) -> String {
                 escape_json_str(&item.status)
             ));
             items_json.push_str(&format!("      \"page_count\": {},\n", item.page_count));
-            items_json.push_str(&format!("      \"elapsed_ms\": {:.1},\n", item.elapsed_ms));
+            items_json.push_str(&format!(
+                "      \"elapsed_ms\": {:.1},\n",
+                sanitize_finite_f64(item.elapsed_ms)
+            ));
             match &item.error {
                 Some(err) => {
                     items_json
@@ -88,7 +91,7 @@ pub fn format_batch_report_json(data: &BatchReportData) -> String {
         data.succeeded,
         data.failed,
         data.skipped,
-        data.elapsed_ms,
+        sanitize_finite_f64(data.elapsed_ms),
         items_json
     )
 }

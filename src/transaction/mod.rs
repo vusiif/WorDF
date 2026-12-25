@@ -6,21 +6,23 @@ pub mod executor;
 pub mod temp_file;
 pub mod validate;
 
-pub use atomic::{atomic_commit_rename, commit_two_phase, is_dir_case_insensitive, is_same_file};
+pub use atomic::{
+    atomic_commit_rename, commit_two_phase, commit_two_phase_split, is_dir_case_insensitive,
+    is_same_file,
+};
 pub use executor::{TaskError, TaskExecutor, TaskFileConfig, TaskResult};
 pub use temp_file::{
     create_exclusive_temp_file, generate_unpredictable_temp_name, os_random_bytes, TempFileGuard,
 };
 pub use validate::{
-    check_future_target_alias, validate_and_isolate_targets, validate_output_target, TargetPaths,
-    ValidatedTargets,
+    check_future_target_alias, collision_key, resume_sidecar_path, validate_and_isolate_targets,
+    validate_output_target, CollisionKey, TargetPaths, ValidatedTargets, RESUME_SIDECAR_EXT,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::io::Write;
     use std::process;
 
     #[test]
@@ -70,7 +72,11 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             use std::os::unix::io::AsRawFd;
             let meta = fs::metadata(&guard.path).expect("File metadata must exist");
-            let fd = guard.file.as_raw_fd();
+            let fd = guard
+                .file
+                .as_ref()
+                .expect("File handle must be open")
+                .as_raw_fd();
             let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
             let ret = unsafe { libc::fstat(fd, &mut stat_buf) };
             assert_eq!(ret, 0, "fstat on retained handle must succeed");
@@ -88,11 +94,8 @@ mod tests {
 
         let payload = b"Direct write test via retained handle without reopening";
         guard
-            .file
-            .write_all(payload)
-            .expect("Write to retained handle must succeed");
-        guard.file.flush().unwrap();
-        guard.file.sync_all().unwrap();
+            .write_all_and_sync(payload)
+            .expect("Write and sync to retained handle must succeed");
 
         let disk_bytes = fs::read(&guard.path).expect("Read from path must succeed");
         assert_eq!(
@@ -123,9 +126,7 @@ mod tests {
         fs::write(&target, existing_data).unwrap();
 
         let mut guard = create_exclusive_temp_file(&target, "pdf").unwrap();
-        guard.file.write_all(b"New attempted content").unwrap();
-        guard.file.flush().unwrap();
-        guard.file.sync_all().unwrap();
+        guard.write_all_and_sync(b"New attempted content").unwrap();
 
         let temp_path = guard.path.clone();
 

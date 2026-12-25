@@ -84,7 +84,7 @@ pub fn format_analysis_json(analysis: &DocumentAnalysis) -> String {
   "schema_version": 1,
   "tool": {{
     "name": "wordf",
-    "version": "1.0.0"
+    "version": "{}"
   }},
   "mode": "analyze",
   "document": {{
@@ -111,6 +111,7 @@ pub fn format_analysis_json(analysis: &DocumentAnalysis) -> String {
   }}
 }}
 "#,
+        escape_json_str(env!("CARGO_PKG_VERSION")),
         escape_json_str(&analysis.format_name),
         analysis.input_bytes,
         meta_json,

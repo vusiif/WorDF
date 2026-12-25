@@ -68,8 +68,14 @@ pub fn run_batch_conversion(config: &BatchConfig) -> Result<BatchSummary, i32> {
     }
 
     // Fail fast on an invalid JSON report target before any conversion work.
+    let mut allow_rep_overwrite = config.overwrite;
     if let Some(rep_path) = &config.report_json {
-        let allow_rep_overwrite = config.overwrite || config.resume;
+        if rep_path.as_os_str() == "-" {
+            eprintln!("Error: stdout report '-' is not supported by WorDF contract.");
+            return Err(2);
+        }
+        allow_rep_overwrite = config.overwrite
+            || (config.resume && crate::cli::resume::is_wor_df_managed_report(rep_path));
         if let Err(msg) = validate_output_target(rep_path, allow_rep_overwrite, "JSON report") {
             eprintln!("Error: {}", msg);
             return Err(4);
@@ -109,7 +115,7 @@ pub fn run_batch_conversion(config: &BatchConfig) -> Result<BatchSummary, i32> {
             elapsed_ms: t_start.elapsed().as_secs_f64() * 1000.0,
         };
         if let Some(ref rep_path) = config.report_json {
-            commit_batch_report(rep_path, config, &summary, Vec::new())?;
+            commit_batch_report(rep_path, allow_rep_overwrite, &summary, Vec::new())?;
         }
         return Ok(summary);
     }
@@ -223,7 +229,7 @@ pub fn run_batch_conversion(config: &BatchConfig) -> Result<BatchSummary, i32> {
 
     if let Some(ref rep_path) = config.report_json {
         let collected_items = items.into_inner().unwrap();
-        commit_batch_report(rep_path, config, &summary, collected_items)?;
+        commit_batch_report(rep_path, allow_rep_overwrite, &summary, collected_items)?;
     }
 
     if failed > 0 {

@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security & Hardening (Round 3 Audit Phase 1)
+- **Sidecar & `--resume` Safety**:
+  - Isolated `<output.pdf>.wordf-fingerprint` sidecars in pre-flight target validation (single & batch), rejected symlinks, and switched sidecar writes to atomic exclusive temp files (`0600` on Unix / `share_mode(0)` on Windows).
+  - Removed static-salt SHA-256 password hashing from sidecars (preventing offline password cracking); `--resume` now fingerprints post-decryption bytes with canonical length-prefixed encoding, input extension, and committed PDF SHA-256 verification.
+  - Decoupled `--resume` from blind `--overwrite`: unmanaged existing PDFs and non-WorDF report files are no longer overwritten without `--overwrite`.
+- **ZIP, CFB, Page-Filter & `docxide-pdf` DoS / Abort Defenses**:
+  - Stream-counted actual decompressed bytes across all DOCX ZIP entries (rejecting spoofed header sizes and cumulative > 64 MiB bombs) and checked image dimensions/pixels on all non-XML entries regardless of ZIP path prefix.
+  - Bounded `patches/docxide-pdf` ZIP reads, chart point indices (`<= 10,000`), `altChunk`/table column spans (`<= 1,024`), WMF blit dimensions, and shadow blur mask buffers (`<= 2048 px`).
+  - Rejected empty, duplicate, and unsorted `ConversionOptions::pages` slices in Core API and `docxide-pdf`, preventing OOB panics/aborts and dangling `/StructParent` keys.
+  - Enforced `MAX_DOC_STREAMS`, error propagation, and stream-size limits prior to decryption and across all CFB streams; guarded TrueType Format 12/4 CMap and DOC metadata offset arithmetic against overflow.
+  - Hardened legacy `compat.rs` entrypoints with input size, encryption, and container validation.
+- **Agile Encryption Hardening**:
+  - Fixed `package_key` slicing to use `keyData/@keyBits`; migrated XML parsing to strict namespace-aware `NsReader` without silent defaults; enforced upfront padded ciphertext length, `flags == 0x40`, and full HMAC key/value length checks.
+  - Replaced non-volatile wiping with `write_volatile` + `SeqCst` fence zeroization across KDF/HMAC buffers and switched HMAC to zero-copy streaming.
+- **CLI, Filesystem Transactions & Font/XML Parity**:
+  - Rejected `--password-stdin` with stdin `-`, batch `--report-json -`, repeated identical password flags, and non-regular FIFO/device inputs; added `sync_all()` + handle-close-before-rename on Windows and POSIX `hard_link` atomic no-clobber fallback.
+  - Fixed false `input.extension_mismatch` and format misreporting on encrypted `.docx` across single, batch, and `--analyze` routes.
+  - Switched XML text scanning, glyph pre-flight, metadata patching, and `--analyze` stats to `quick-xml` text nodes (with entity decoding, balanced nested `<w:r>`, mixed-script run splitting, `w:eastAsiaTheme` stripping, self-closing `<w:styles/>` & localized default style support, and `core.xml` preservation).
+  - Added multi-font in-memory registration (`register_fallback_font_bytes`) and single-file `DOCXIDE_FONTS` + `env::split_paths` support in `patches/docxide-pdf`.
+- **Compliance, CI & Release Packaging**:
+  - Added Apache-2.0 §4(b) modification notices across modified `patches/docxide-pdf` files and bundled `THIRD_PARTY_LICENSES/` (Apache-2.0, OFL-1.1, NOTICE) in `scripts/release.sh` and `scripts/release.ps1`; fixed macOS BSD compatibility in `release.sh`, hardened `release.ps1`, added `.gitattributes`, and expanded CI with `--locked`, `--no-default-features`, `--release`, and `permissions: contents: read`.
+
 ## [1.1.0] - 2026-11-26
 
 ### Added

@@ -1,3 +1,5 @@
+// Modified by WorDF: bounded table grid columns, gridSpan, and gridBefore to prevent OOM.
+
 use std::io::{Read, Seek};
 
 use crate::model::{
@@ -210,6 +212,8 @@ fn resolve_h_border(upper_bottom: CellBorder, lower_top: CellBorder) -> CellBord
     upper_bottom
 }
 
+const MAX_TABLE_COLS: usize = 1_024;
+
 pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
     node: roxmltree::Node,
     ctx: &mut ParseContext<'_, R>,
@@ -220,6 +224,7 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
         .flat_map(|grid| grid.children())
         .filter(|n| n.has_tag_name((WML_NS, "gridCol")))
         .filter_map(|n| twips_attr(n, "w"))
+        .take(MAX_TABLE_COLS)
         .collect();
 
     let tbl_pr = wml(node, "tblPr");
@@ -401,6 +406,9 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                 .into_iter()
                 .filter(|n| n.has_tag_name((WML_NS, "tc")))
             {
+                if row_widths.len() >= MAX_TABLE_COLS {
+                    break;
+                }
                 let tc_pr = wml(tc, "tcPr");
                 let w = tc_pr
                     .and_then(|pr| wml(pr, "tcW"))
@@ -410,8 +418,10 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                     .and_then(|pr| wml_attr(pr, "gridSpan"))
                     .and_then(|v| v.parse::<u16>().ok())
                     .unwrap_or(1)
-                    .max(1) as usize;
-                for _ in 0..span {
+                    .clamp(1, MAX_TABLE_COLS as u16) as usize;
+                let remaining = MAX_TABLE_COLS.saturating_sub(row_widths.len());
+                let emit = span.min(remaining);
+                for _ in 0..emit {
                     row_widths.push(w / span as f32);
                 }
             }
@@ -449,7 +459,8 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
         let grid_before = tr_pr
             .and_then(|pr| wml_attr(pr, "gridBefore"))
             .and_then(|v| v.parse::<u16>().ok())
-            .map_or(0, usize::from);
+            .map_or(0, usize::from)
+            .min(MAX_TABLE_COLS);
 
         // Per-row table property exceptions (§17.4.60): merge with base table
         // borders — specified exception borders override, unspecified inherit.
@@ -486,7 +497,8 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
             let grid_span = tc_pr
                 .and_then(|pr| wml_attr(pr, "gridSpan"))
                 .and_then(|v| v.parse::<u16>().ok())
-                .unwrap_or(1);
+                .unwrap_or(1)
+                .clamp(1, MAX_TABLE_COLS as u16);
 
             let v_merge = tc_pr
                 .and_then(|pr| wml(pr, "vMerge"))
@@ -522,7 +534,7 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                 &mut *lists
             };
 
-            let span_end = ci + grid_span as usize;
+            let span_end = ci.saturating_add(grid_span as usize).min(MAX_TABLE_COLS);
 
             // Base style borders (position-aware: outer vs inner)
             let style_borders = row_effective_tbl_borders.map(|tb| CellBorders {
@@ -908,7 +920,9 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                 text_direction,
                 hide_mark,
             });
-            grid_col += grid_span as usize;
+            grid_col = grid_col
+                .saturating_add(grid_span as usize)
+                .min(MAX_TABLE_COLS);
         }
         rows.push(TableRow {
             cells,

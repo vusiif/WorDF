@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use wordf::format::MAX_INPUT_BYTES;
 use wordf::transaction::{
-    commit_two_phase, create_exclusive_temp_file, TaskExecutor, ValidatedTargets,
+    commit_two_phase_split, create_exclusive_temp_file, TaskExecutor, ValidatedTargets,
 };
 use wordf::{convert, ConversionOptions};
 
@@ -45,6 +45,8 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
             process::exit(map_conversion_error_to_exit_code(&e.kind));
         }
     };
+    let effective_bytes = decrypted_holder.as_deref().unwrap_or(&input_bytes);
+    let input_ext = crate::cli::resume::normalized_input_ext(&config.validated.input_canonical);
 
     let is_streaming = config.validated.input_canonical.as_os_str() == "-"
         || config.validated.output_pdf_path.as_os_str() == "-";
@@ -53,7 +55,8 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
         && !is_streaming
         && config.validated.output_pdf_path.exists()
         && crate::cli::resume::check_resume_match(
-            &input_bytes,
+            effective_bytes,
+            input_ext.as_deref(),
             &config.validated.output_pdf_path,
             config.options,
             config.strict,
@@ -61,7 +64,8 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
     {
         if let Some(ref rep_path) = config.validated.report_json_path {
             let meta = ReportMeta {
-                input_bytes: &input_bytes,
+                effective_bytes,
+                raw_input_len: input_bytes.len(),
                 warnings: &[],
                 pdf_bytes_len: fs::metadata(&config.validated.output_pdf_path)
                     .map(|m| m.len() as usize)
@@ -99,7 +103,6 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
         );
     }
 
-    let effective_bytes = decrypted_holder.as_deref().unwrap_or(&input_bytes);
     let t_conv = Instant::now();
     let mut output = match convert(effective_bytes, config.options) {
         Ok(out) => out,
@@ -149,7 +152,8 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
         );
         if let Some(ref rep_path) = config.validated.report_json_path {
             let meta = ReportMeta {
-                input_bytes: &input_bytes,
+                effective_bytes,
+                raw_input_len: input_bytes.len(),
                 warnings: &output.warnings,
                 pdf_bytes_len: 0,
                 page_count: 0,
@@ -167,7 +171,8 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
     // Stream output route: stdout
     if config.validated.output_pdf_path.as_os_str() == "-" {
         let meta = ReportMeta {
-            input_bytes: &input_bytes,
+            effective_bytes,
+            raw_input_len: input_bytes.len(),
             warnings: &output.warnings,
             pdf_bytes_len: output.pdf.len(),
             page_count: output.page_count,
@@ -184,7 +189,11 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
         Err(code) => process::exit(code),
     };
 
-    if pdf_guard.file.write_all(&output.pdf).is_err() || pdf_guard.file.flush().is_err() {
+    if let Err(e) = pdf_guard.write_all_and_sync(&output.pdf) {
+        eprintln!(
+            "Error writing temporary PDF file {:?}: {}",
+            pdf_guard.path, e
+        );
         pdf_guard.cleanup();
         process::exit(4);
     }
@@ -195,7 +204,8 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
             process::exit(c);
         });
         let meta = ReportMeta {
-            input_bytes: &input_bytes,
+            effective_bytes,
+            raw_input_len: input_bytes.len(),
             warnings: &output.warnings,
             pdf_bytes_len: output.pdf.len(),
             page_count: output.page_count,
@@ -204,7 +214,11 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
             conv_ms,
         };
         let json = build_report_json(config, &meta);
-        if r_guard.file.write_all(json.as_bytes()).is_err() || r_guard.file.flush().is_err() {
+        if let Err(e) = r_guard.write_all_and_sync(json.as_bytes()) {
+            eprintln!(
+                "Error writing temporary JSON report file {:?}: {}",
+                r_guard.path, e
+            );
             pdf_guard.cleanup();
             r_guard.cleanup();
             process::exit(4);
@@ -212,22 +226,28 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
         r_guard
     });
 
-    if let Err(code) = commit_two_phase(
+    if let Err(code) = commit_two_phase_split(
         &mut pdf_guard,
         &config.validated.output_pdf_path,
         report_guard.as_mut(),
         config.validated.report_json_path.as_deref(),
         config.validated.overwrite,
+        config.validated.report_overwrite,
     ) {
         process::exit(code);
     }
 
     let fp = crate::cli::resume::compute_conversion_fingerprint(
-        &input_bytes,
+        effective_bytes,
+        input_ext.as_deref(),
         config.options,
         config.strict,
     );
-    let _ = crate::cli::resume::write_resume_fingerprint(&config.validated.output_pdf_path, &fp);
+    let _ = crate::cli::resume::write_resume_fingerprint(
+        &config.validated.output_pdf_path,
+        &fp,
+        &output.pdf,
+    );
     exit_committed(config);
 }
 
@@ -274,7 +294,8 @@ fn read_input_bytes(path: &Path) -> Vec<u8> {
 
 fn deliver_stdout(config: &SingleConfig<'_>, pdf_bytes: &[u8], meta: &ReportMeta<'_>) -> ! {
     let mut stdout = std::io::stdout().lock();
-    if stdout.write_all(pdf_bytes).is_err() || stdout.flush().is_err() {
+    if let Err(e) = stdout.write_all(pdf_bytes).and_then(|_| stdout.flush()) {
+        eprintln!("Error writing PDF output to stdout: {}", e);
         process::exit(4);
     }
     if let Some(ref rep_path) = config.validated.report_json_path {

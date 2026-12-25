@@ -1,8 +1,8 @@
 //! Office Open XML (DOCX) ZIP container pre-flight validation.
 //! License: GPL-3.0-or-later
 
-use std::io::{Cursor, Read};
-use zip::ZipArchive;
+use std::io::{Cursor, ErrorKind, Read};
+use zip::{CompressionMethod, ZipArchive};
 
 use crate::{ConversionError, ConversionErrorKind};
 
@@ -13,9 +13,44 @@ pub const MAX_DOCX_AUX_XML_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB
 pub const MAX_DOCX_MEDIA_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB
 pub const MAX_IMAGE_DIMENSION: usize = 8_192;
 pub const MAX_IMAGE_PIXELS: usize = 67_108_864; // 64 Mpx (8192 x 8192)
+pub const MAX_COMPRESSION_RATIO: u64 = 100;
+
+const IMAGE_HEADER_CAPTURE_BYTES: usize = 64 * 1024;
+
+fn has_illegal_zip_path(name: &str) -> bool {
+    name.split(['/', '\\']).any(|s| s == "..")
+        || name.starts_with('/')
+        || name.starts_with('\\')
+        || name.contains('\\')
+        || (name.len() >= 2 && name.as_bytes()[1] == b':')
+}
+
+fn is_media_path(lower_name: &str) -> bool {
+    lower_name.starts_with("word/media/")
+        || lower_name.ends_with(".png")
+        || lower_name.ends_with(".jpg")
+        || lower_name.ends_with(".jpeg")
+        || lower_name.ends_with(".gif")
+        || lower_name.ends_with(".bmp")
+        || lower_name.ends_with(".tiff")
+        || lower_name.ends_with(".tif")
+        || lower_name.ends_with(".webp")
+        || lower_name.ends_with(".emf")
+        || lower_name.ends_with(".wmf")
+}
 
 /// Validate DOCX ZIP container, check mandatory parts, limits, and potential bombs.
 pub fn validate_docx_package(bytes: &[u8]) -> Result<(), ConversionError> {
+    validate_docx_zip_limits(bytes, true)
+}
+
+/// Validate DOCX ZIP container with optional enforcement of relationship parts
+/// (used by full package validation with `require_rels = true` and low-level
+/// XML adaptation helpers with `require_rels = false`).
+pub(crate) fn validate_docx_zip_limits(
+    bytes: &[u8],
+    require_rels: bool,
+) -> Result<(), ConversionError> {
     let cursor = Cursor::new(bytes);
     let mut archive = ZipArchive::new(cursor).map_err(|e| ConversionError {
         kind: ConversionErrorKind::CorruptInput,
@@ -37,17 +72,18 @@ pub fn validate_docx_package(bytes: &[u8]) -> Result<(), ConversionError> {
     let mut has_document_xml = false;
     let mut has_rels = false;
     let mut total_uncompressed: u64 = 0;
+    let mut chunk = [0u8; 8192];
 
     for i in 0..entry_count {
-        let mut file = archive.by_index(i).map_err(|e| ConversionError {
+        let file = archive.by_index(i).map_err(|e| ConversionError {
             kind: ConversionErrorKind::CorruptInput,
             message: format!("Corrupted entry header in DOCX ZIP: {}", e),
         })?;
 
         let name = file.name().to_string();
 
-        // Path traversal check
-        if name.contains("..") || name.starts_with('/') || name.starts_with('\\') {
+        // Path traversal / unsafe path check (segment-based, allows benign "fig..1.png")
+        if has_illegal_zip_path(&name) {
             return Err(ConversionError {
                 kind: ConversionErrorKind::CorruptInput,
                 message: format!("Illegal path traversal attempt in ZIP entry: '{}'", name),
@@ -70,10 +106,89 @@ pub fn validate_docx_package(bytes: &[u8]) -> Result<(), ConversionError> {
             has_rels = true;
         }
 
-        let uncompressed_size = file.size();
+        let declared_size = file.size();
         let compressed_size = file.compressed_size();
+        let compression = file.compression();
 
-        total_uncompressed = total_uncompressed.saturating_add(uncompressed_size);
+        let lower_name = name.to_ascii_lowercase();
+        let is_main_xml = lower_name == "word/document.xml";
+        let is_aux_xml =
+            !is_main_xml && (lower_name.ends_with(".xml") || lower_name.ends_with(".rels"));
+        let is_xml_like = is_main_xml || is_aux_xml;
+        let is_known_media = !is_xml_like && is_media_path(&lower_name);
+
+        let part_limit = if is_main_xml {
+            MAX_DOCX_MAIN_XML_BYTES
+        } else if is_aux_xml {
+            MAX_DOCX_AUX_XML_BYTES
+        } else if is_known_media {
+            MAX_DOCX_MEDIA_BYTES
+        } else {
+            MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES
+        };
+
+        let remaining_total = MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
+        let entry_limit = part_limit.min(remaining_total);
+
+        let mut actual_bytes: u64 = 0;
+        let mut head_buf = Vec::new();
+        let mut bounded = file.take(entry_limit.saturating_add(1));
+
+        loop {
+            match bounded.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    actual_bytes = actual_bytes.saturating_add(n as u64);
+                    if !is_xml_like && head_buf.len() < IMAGE_HEADER_CAPTURE_BYTES {
+                        let need = IMAGE_HEADER_CAPTURE_BYTES - head_buf.len();
+                        head_buf.extend_from_slice(&chunk[..n.min(need)]);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(ConversionError {
+                        kind: ConversionErrorKind::CorruptInput,
+                        message: format!("Failed to decompress DOCX ZIP entry '{}': {}", name, e),
+                    });
+                }
+            }
+        }
+
+        // Enforce per-part limit on actual decompressed bytes
+        if actual_bytes > part_limit {
+            let msg = if is_main_xml {
+                format!(
+                    "Main XML part 'word/document.xml' decompressed size exceeds limit of {} bytes",
+                    MAX_DOCX_MAIN_XML_BYTES
+                )
+            } else if is_aux_xml {
+                format!(
+                    "Auxiliary XML/rels part '{}' decompressed size exceeds limit of {} bytes",
+                    name, MAX_DOCX_AUX_XML_BYTES
+                )
+            } else if is_known_media {
+                format!(
+                    "Media item '{}' decompressed size exceeds limit of {} bytes",
+                    name, MAX_DOCX_MEDIA_BYTES
+                )
+            } else {
+                format!(
+                    "ZIP entry '{}' decompressed size exceeds limit of {} bytes",
+                    name, part_limit
+                )
+            };
+            return Err(ConversionError {
+                kind: ConversionErrorKind::ResourceLimit,
+                message: msg,
+            });
+        }
+
+        total_uncompressed = total_uncompressed
+            .checked_add(actual_bytes)
+            .ok_or_else(|| ConversionError {
+                kind: ConversionErrorKind::ResourceLimit,
+                message: "Cumulative decompressed size overflow".to_string(),
+            })?;
         if total_uncompressed > MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES {
             return Err(ConversionError {
                 kind: ConversionErrorKind::ResourceLimit,
@@ -84,103 +199,91 @@ pub fn validate_docx_package(bytes: &[u8]) -> Result<(), ConversionError> {
             });
         }
 
-        // Part-specific budget checks
-        if name == "word/document.xml" {
-            if uncompressed_size > MAX_DOCX_MAIN_XML_BYTES {
-                return Err(ConversionError {
-                    kind: ConversionErrorKind::ResourceLimit,
-                    message: format!(
-                        "Main XML part 'word/document.xml' uncompressed size {} exceeds limit of {} bytes",
-                        uncompressed_size, MAX_DOCX_MAIN_XML_BYTES
-                    ),
-                });
-            }
-        } else if name.ends_with(".xml") || name.ends_with(".rels") {
-            if uncompressed_size > MAX_DOCX_AUX_XML_BYTES {
-                return Err(ConversionError {
-                    kind: ConversionErrorKind::ResourceLimit,
-                    message: format!(
-                        "Auxiliary XML/rels part '{}' uncompressed size {} exceeds limit of {} bytes",
-                        name, uncompressed_size, MAX_DOCX_AUX_XML_BYTES
-                    ),
-                });
-            }
-        } else if name.starts_with("word/media/") {
-            if uncompressed_size > MAX_DOCX_MEDIA_BYTES {
-                return Err(ConversionError {
-                    kind: ConversionErrorKind::ResourceLimit,
-                    message: format!(
-                        "Media item '{}' uncompressed size {} exceeds limit of {} bytes",
-                        name, uncompressed_size, MAX_DOCX_MEDIA_BYTES
-                    ),
-                });
-            }
-            // Buffer at most 64 KiB first; if header needs more, cap strictly at MAX_DOCX_MEDIA_BYTES
-            let mut img_header = Vec::new();
-            if file
-                .by_ref()
-                .take(65536)
-                .read_to_end(&mut img_header)
-                .is_ok()
-            {
-                let size_opt = match imagesize::blob_size(&img_header) {
-                    Ok(s) => Ok(s),
-                    Err(_) => {
-                        let remaining =
-                            MAX_DOCX_MEDIA_BYTES.saturating_sub(img_header.len() as u64);
-                        if (&mut file)
-                            .take(remaining + 1)
-                            .read_to_end(&mut img_header)
-                            .is_ok()
-                            && img_header.len() as u64 > MAX_DOCX_MEDIA_BYTES
-                        {
-                            return Err(ConversionError {
-                                kind: ConversionErrorKind::ResourceLimit,
-                                message: format!(
-                                    "Media item '{}' decompressed size exceeds limit of {} bytes",
-                                    name, MAX_DOCX_MEDIA_BYTES
-                                ),
-                            });
-                        }
-                        imagesize::blob_size(&img_header)
-                    }
-                };
+        // Reject header-vs-actual size spoofing
+        if actual_bytes != declared_size {
+            return Err(ConversionError {
+                kind: ConversionErrorKind::CorruptInput,
+                message: format!(
+                    "ZIP entry '{}' declared uncompressed size {} does not match actual decompressed size {}",
+                    name, declared_size, actual_bytes
+                ),
+            });
+        }
 
-                if let Ok(size) = size_opt {
-                    if size.width > MAX_IMAGE_DIMENSION || size.height > MAX_IMAGE_DIMENSION {
-                        return Err(ConversionError {
-                            kind: ConversionErrorKind::ResourceLimit,
-                            message: format!(
-                                "Image '{}' dimensions {}x{} exceed maximum allowed single-dimension limit of {}px",
-                                name, size.width, size.height, MAX_IMAGE_DIMENSION
-                            ),
-                        });
-                    }
-                    let pixels = size.width.saturating_mul(size.height);
-                    if pixels > MAX_IMAGE_PIXELS {
-                        return Err(ConversionError {
-                            kind: ConversionErrorKind::ResourceLimit,
-                            message: format!(
-                                "Image '{}' total pixels {} exceed maximum allowed limit of {}px",
-                                name, pixels, MAX_IMAGE_PIXELS
-                            ),
-                        });
-                    }
-                }
+        // Compression ratio and Stored integrity checks on actual bytes
+        if compression == CompressionMethod::Stored {
+            if (compressed_size == 0 && actual_bytes > 0) || compressed_size != actual_bytes {
+                return Err(ConversionError {
+                    kind: ConversionErrorKind::CorruptInput,
+                    message: format!(
+                        "Stored ZIP entry '{}' compressed size {} does not match actual size {}",
+                        name, compressed_size, actual_bytes
+                    ),
+                });
+            }
+        } else {
+            if actual_bytes > 1024 * 1024
+                && (compressed_size == 0 || actual_bytes / compressed_size > MAX_COMPRESSION_RATIO)
+            {
+                return Err(ConversionError {
+                    kind: ConversionErrorKind::ResourceLimit,
+                    message: format!(
+                        "Abnormal compression ratio for entry '{}' ({} decompressed / {} compressed bytes)",
+                        name, actual_bytes, compressed_size
+                    ),
+                });
+            }
+            if compressed_size == 0 && actual_bytes > 0 {
+                return Err(ConversionError {
+                    kind: ConversionErrorKind::CorruptInput,
+                    message: format!(
+                        "ZIP entry '{}' has zero compressed size for {} decompressed bytes",
+                        name, actual_bytes
+                    ),
+                });
             }
         }
 
-        // Compression ratio check for zip bombs
-        if uncompressed_size > 1024 * 1024 && compressed_size > 0 {
-            let ratio = uncompressed_size / compressed_size;
-            if ratio > 100 {
-                return Err(ConversionError {
-                    kind: ConversionErrorKind::ResourceLimit,
-                    message: format!(
-                        "Abnormal compression ratio ({} : 1) for entry '{}'",
-                        ratio, name
-                    ),
-                });
+        // Image dimension/pixel bomb check on every non-XML entry
+        if !is_xml_like && !head_buf.is_empty() {
+            if let Ok(size) = imagesize::blob_size(&head_buf) {
+                if actual_bytes > MAX_DOCX_MEDIA_BYTES {
+                    return Err(ConversionError {
+                        kind: ConversionErrorKind::ResourceLimit,
+                        message: format!(
+                            "Media item '{}' decompressed size {} exceeds limit of {} bytes",
+                            name, actual_bytes, MAX_DOCX_MEDIA_BYTES
+                        ),
+                    });
+                }
+                if size.width > MAX_IMAGE_DIMENSION || size.height > MAX_IMAGE_DIMENSION {
+                    return Err(ConversionError {
+                        kind: ConversionErrorKind::ResourceLimit,
+                        message: format!(
+                            "Image '{}' dimensions {}x{} exceed maximum allowed single-dimension limit of {}px",
+                            name, size.width, size.height, MAX_IMAGE_DIMENSION
+                        ),
+                    });
+                }
+                let pixels =
+                    size.width
+                        .checked_mul(size.height)
+                        .ok_or_else(|| ConversionError {
+                            kind: ConversionErrorKind::ResourceLimit,
+                            message: format!(
+                                "Image '{}' dimensions {}x{} overflow pixel count limit",
+                                name, size.width, size.height
+                            ),
+                        })?;
+                if pixels > MAX_IMAGE_PIXELS {
+                    return Err(ConversionError {
+                        kind: ConversionErrorKind::ResourceLimit,
+                        message: format!(
+                            "Image '{}' total pixels {} exceed maximum allowed limit of {}px",
+                            name, pixels, MAX_IMAGE_PIXELS
+                        ),
+                    });
+                }
             }
         }
     }
@@ -199,7 +302,7 @@ pub fn validate_docx_package(bytes: &[u8]) -> Result<(), ConversionError> {
         });
     }
 
-    if !has_rels {
+    if require_rels && !has_rels {
         return Err(ConversionError {
             kind: ConversionErrorKind::CorruptInput,
             message:
@@ -209,4 +312,99 @@ pub fn validate_docx_package(bytes: &[u8]) -> Result<(), ConversionError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    fn make_docx_with_extra(extra_entries: &[(&str, &[u8], CompressionMethod)]) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut buf);
+            let opt = SimpleFileOptions::default();
+            writer.start_file("[Content_Types].xml", opt).unwrap();
+            writer.write_all(b"<Types/>").unwrap();
+            writer.start_file("_rels/.rels", opt).unwrap();
+            writer.write_all(b"<Relationships/>").unwrap();
+            writer.start_file("word/document.xml", opt).unwrap();
+            writer.write_all(b"<w:document/>").unwrap();
+            for &(name, data, method) in extra_entries {
+                let entry_opt = SimpleFileOptions::default().compression_method(method);
+                writer.start_file(name, entry_opt).unwrap();
+                writer.write_all(data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    fn make_png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut png = Vec::with_capacity(33);
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        png.extend_from_slice(&[0u8; 4]);
+        png
+    }
+
+    #[test]
+    fn test_path_traversal_rules() {
+        assert!(!has_illegal_zip_path("word/media/fig..1.png"));
+        assert!(!has_illegal_zip_path("word/document.xml"));
+        assert!(has_illegal_zip_path("../evil.xml"));
+        assert!(has_illegal_zip_path("word/../evil.xml"));
+        assert!(has_illegal_zip_path("word\\evil.xml"));
+        assert!(has_illegal_zip_path("/etc/passwd"));
+        assert!(has_illegal_zip_path("C:evil.xml"));
+    }
+
+    #[test]
+    fn test_benign_double_dot_filename_accepted() {
+        let docx = make_docx_with_extra(&[(
+            "word/media/fig..1.png",
+            &make_png_header(100, 100),
+            CompressionMethod::Deflated,
+        )]);
+        assert!(validate_docx_package(&docx).is_ok());
+    }
+
+    #[test]
+    fn test_hidden_and_uppercase_image_dimension_bomb_rejected() {
+        let bomb_png = make_png_header(10_000, 10_000);
+        let docx_upper = make_docx_with_extra(&[(
+            "WORD/MEDIA/BOMB.PNG",
+            &bomb_png,
+            CompressionMethod::Deflated,
+        )]);
+        let err = validate_docx_package(&docx_upper).unwrap_err();
+        assert_eq!(err.kind, ConversionErrorKind::ResourceLimit);
+
+        let docx_hidden =
+            make_docx_with_extra(&[("custom/blob.bin", &bomb_png, CompressionMethod::Stored)]);
+        let err2 = validate_docx_package(&docx_hidden).unwrap_err();
+        assert_eq!(err2.kind, ConversionErrorKind::ResourceLimit);
+    }
+
+    #[test]
+    fn test_high_compression_ratio_rejected() {
+        let zeros = vec![0u8; 2 * 1024 * 1024];
+        let docx = make_docx_with_extra(&[("word/extra.bin", &zeros, CompressionMethod::Deflated)]);
+        let err = validate_docx_package(&docx).unwrap_err();
+        assert_eq!(err.kind, ConversionErrorKind::ResourceLimit);
+        assert!(err.message.contains("compression ratio"));
+    }
+
+    #[test]
+    fn test_stored_large_entry_allowed() {
+        let data = vec![0x41u8; 2 * 1024 * 1024];
+        let docx = make_docx_with_extra(&[("word/extra.bin", &data, CompressionMethod::Stored)]);
+        assert!(validate_docx_package(&docx).is_ok());
+    }
 }

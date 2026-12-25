@@ -42,6 +42,17 @@ pub fn decrypt_agile_package(
         });
     }
 
+    let flags = u32::from_le_bytes([info_bytes[4], info_bytes[5], info_bytes[6], info_bytes[7]]);
+    if flags != 0x40 {
+        return Err(ConversionError {
+            kind: ConversionErrorKind::CorruptInput,
+            message: format!(
+                "Invalid Agile EncryptionInfo header flags: expected 0x00000040, got 0x{:08X}",
+                flags
+            ),
+        });
+    }
+
     let xml = std::str::from_utf8(&info_bytes[8..]).map_err(|_| ConversionError {
         kind: ConversionErrorKind::CorruptInput,
         message: "EncryptionInfo XML contains invalid UTF-8 bytes".to_string(),
@@ -78,20 +89,22 @@ pub fn decrypt_agile_package(
         p_enc.hash_algo,
     ));
 
-    let ver_input =
+    let ver_input = ZeroizeBuffer(
         aes_cbc_decrypt(&k_input, &iv, &p_enc.encrypted_verifier_hash_input).map_err(|e| {
             ConversionError {
-                kind: ConversionErrorKind::Encrypted,
+                kind: ConversionErrorKind::CorruptInput,
                 message: format!("Decryption failed for verifier input: {}", e),
             }
-        })?;
-    let ver_val =
+        })?,
+    );
+    let ver_val = ZeroizeBuffer(
         aes_cbc_decrypt(&k_val, &iv, &p_enc.encrypted_verifier_hash_value).map_err(|e| {
             ConversionError {
-                kind: ConversionErrorKind::Encrypted,
+                kind: ConversionErrorKind::CorruptInput,
                 message: format!("Decryption failed for verifier value: {}", e),
             }
-        })?;
+        })?,
+    );
 
     let expected_hash = p_enc.hash_algo.digest(&ver_input);
     if ver_val.len() < expected_hash.len()
@@ -105,18 +118,19 @@ pub fn decrypt_agile_package(
 
     let dec_key = ZeroizeBuffer(
         aes_cbc_decrypt(&k_key, &iv, &p_enc.encrypted_key_value).map_err(|e| ConversionError {
-            kind: ConversionErrorKind::Encrypted,
+            kind: ConversionErrorKind::CorruptInput,
             message: format!("Decryption failed for package key: {}", e),
         })?,
     );
 
-    if dec_key.len() < p_enc.key_bytes {
+    if dec_key.len() < info.key_data.key_bytes {
         return Err(ConversionError {
             kind: ConversionErrorKind::CorruptInput,
-            message: "Decrypted package key buffer shorter than declared key size".to_string(),
+            message: "Decrypted package key buffer shorter than declared keyData key size"
+                .to_string(),
         });
     }
-    let package_key = &dec_key[..p_enc.key_bytes];
+    let package_key = &dec_key[..info.key_data.key_bytes];
 
     if pkg_bytes.len() < 8 {
         return Err(ConversionError {
@@ -125,12 +139,35 @@ pub fn decrypt_agile_package(
         });
     }
 
-    let orig_size = u64::from_le_bytes(pkg_bytes[..8].try_into().unwrap());
+    let orig_size = u64::from_le_bytes([
+        pkg_bytes[0],
+        pkg_bytes[1],
+        pkg_bytes[2],
+        pkg_bytes[3],
+        pkg_bytes[4],
+        pkg_bytes[5],
+        pkg_bytes[6],
+        pkg_bytes[7],
+    ]);
     if orig_size > crate::format::MAX_INPUT_BYTES as u64 {
         return Err(ConversionError {
             kind: ConversionErrorKind::ResourceLimit,
             message: format!(
                 "Encrypted package size {} exceeds 128 MiB resource limit",
+                orig_size
+            ),
+        });
+    }
+
+    let ciphertext = &pkg_bytes[8..];
+    let expected_cipher_len = (orig_size as usize).div_ceil(16) * 16;
+    if ciphertext.len() != expected_cipher_len {
+        return Err(ConversionError {
+            kind: ConversionErrorKind::CorruptInput,
+            message: format!(
+                "EncryptedPackage ciphertext length ({} bytes) does not match expected padded length ({} bytes) for declared size {}",
+                ciphertext.len(),
+                expected_cipher_len,
                 orig_size
             ),
         });
@@ -169,9 +206,18 @@ pub fn decrypt_agile_package(
         );
 
         let dig_len = info.key_data.hash_algo.digest_size();
-        let hmac_key = &hmac_key_buf[..dig_len.min(hmac_key_buf.len())];
+        if hmac_key_buf.len() < dig_len || exp_hmac_buf.len() < dig_len {
+            return Err(ConversionError {
+                kind: ConversionErrorKind::CorruptInput,
+                message: format!(
+                    "Decrypted dataIntegrity HMAC buffers are shorter than digest size ({} bytes)",
+                    dig_len
+                ),
+            });
+        }
+        let hmac_key = &hmac_key_buf[..dig_len];
         let computed = info.key_data.hash_algo.hmac(hmac_key, pkg_bytes);
-        let expected = &exp_hmac_buf[..dig_len.min(exp_hmac_buf.len())];
+        let expected = &exp_hmac_buf[..dig_len];
 
         if !constant_time_compare(&computed, expected) {
             return Err(ConversionError {
@@ -181,10 +227,13 @@ pub fn decrypt_agile_package(
         }
     }
 
-    let ciphertext = &pkg_bytes[8..];
     let mut decrypted_payload = Vec::with_capacity(ciphertext.len());
     let segment_size = 4096;
     let num_segments = ciphertext.len().div_ceil(segment_size);
+    let salt_len = info.key_data.salt_value.len();
+    let mut seg_hash_buf = Vec::with_capacity(salt_len + 4);
+    seg_hash_buf.extend_from_slice(&info.key_data.salt_value);
+    seg_hash_buf.extend_from_slice(&[0u8; 4]);
 
     for seg_idx in 0..num_segments {
         let start = seg_idx * segment_size;
@@ -194,15 +243,13 @@ pub fn decrypt_agile_package(
             break;
         }
 
-        let mut seg_hash_buf = Vec::with_capacity(info.key_data.salt_value.len() + 4);
-        seg_hash_buf.extend_from_slice(&info.key_data.salt_value);
-        seg_hash_buf.extend_from_slice(&(seg_idx as u32).to_le_bytes());
+        seg_hash_buf[salt_len..salt_len + 4].copy_from_slice(&(seg_idx as u32).to_le_bytes());
         let seg_iv_hash = info.key_data.hash_algo.digest(&seg_hash_buf);
 
         let seg_dec =
             aes_cbc_decrypt(package_key, &seg_iv_hash[..16], seg_cipher).map_err(|e| {
                 ConversionError {
-                    kind: ConversionErrorKind::Encrypted,
+                    kind: ConversionErrorKind::CorruptInput,
                     message: format!("Decryption failed on package segment {}: {}", seg_idx, e),
                 }
             })?;

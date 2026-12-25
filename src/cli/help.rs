@@ -41,7 +41,7 @@ pub fn print_help() {
     println!(
         "      --keywords <string>   Set or override document Keywords metadata in generated PDF"
     );
-    println!("      --resume              Skip conversion if target PDF already exists and is newer than input");
+    println!("      --resume              Skip conversion if target PDF passes SHA-256 fingerprint and PDF integrity verification");
     println!("      --report-json <path>  Emit machine-readable JSON execution report");
     println!("      --font-path <path>    Local font file or directory for offline CJK injection");
     println!(

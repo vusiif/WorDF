@@ -3,12 +3,15 @@
 
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use wordf::font::{extract_font_family_names, is_cjk_char, FontFallbackChain};
 
+/// Maximum size of a single font file read during discovery (64 MiB).
+pub const MAX_FONT_FILE_BYTES: usize = 64 * 1024 * 1024;
+
 pub struct DiscoveredFonts {
-    pub font_bytes: Vec<Vec<u8>>,
     pub font_dir: Option<PathBuf>,
     pub font_dirs: Vec<PathBuf>,
     pub family_names: Vec<String>,
@@ -24,15 +27,50 @@ pub fn normalize_parent_dir(parent: Option<&Path>) -> PathBuf {
     }
 }
 
+fn read_bounded_font_file(path: &Path) -> io::Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Font path is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_FONT_FILE_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Font file size ({} bytes) exceeds maximum limit of {} bytes (64 MiB)",
+                meta.len(),
+                MAX_FONT_FILE_BYTES
+            ),
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FONT_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_FONT_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Font file exceeds maximum limit of {} bytes (64 MiB)",
+                MAX_FONT_FILE_BYTES
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
 #[allow(dead_code)]
-pub fn inspect_fonts(path_str: Option<&String>) -> Result<DiscoveredFonts, i32> {
-    let paths = path_str.map(|s| vec![s.clone()]).unwrap_or_default();
+pub fn inspect_fonts<P: AsRef<Path>>(path: Option<P>) -> Result<DiscoveredFonts, i32> {
+    let paths: Vec<PathBuf> = path
+        .map(|p| vec![p.as_ref().to_path_buf()])
+        .unwrap_or_default();
     inspect_font_chain(&paths)
 }
 
-pub fn inspect_font_chain(explicit_paths: &[String]) -> Result<DiscoveredFonts, i32> {
+pub fn inspect_font_chain(explicit_paths: &[PathBuf]) -> Result<DiscoveredFonts, i32> {
     let mut df = DiscoveredFonts {
-        font_bytes: Vec::new(),
         font_dir: None,
         font_dirs: Vec::new(),
         family_names: Vec::new(),
@@ -42,17 +80,16 @@ pub fn inspect_font_chain(explicit_paths: &[String]) -> Result<DiscoveredFonts, 
     };
 
     // 1. Strict existence validation for all explicit font paths
-    for p_str in explicit_paths {
-        let p = Path::new(p_str);
+    for p in explicit_paths {
         if !p.exists() {
             eprintln!("Error: Specified font path {:?} does not exist.", p);
             return Err(4);
         }
     }
 
-    let mut candidate_paths: Vec<PathBuf> = explicit_paths.iter().map(PathBuf::from).collect();
+    let mut candidate_paths: Vec<PathBuf> = explicit_paths.to_vec();
     if candidate_paths.is_empty() {
-        if let Ok(env_fp) = env::var("DOCXIDE_FONTS") {
+        if let Some(env_fp) = env::var_os("DOCXIDE_FONTS") {
             for p in env::split_paths(&env_fp) {
                 if p.exists() {
                     candidate_paths.push(p);
@@ -89,22 +126,25 @@ pub fn inspect_font_chain(explicit_paths: &[String]) -> Result<DiscoveredFonts, 
                 df.font_dirs.push(dir);
             }
             if let Ok(entries) = fs::read_dir(p) {
+                let mut dir_fonts = Vec::new();
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
                         let ext_lower = ext.to_lowercase();
                         if ext_lower == "ttf" || ext_lower == "otf" || ext_lower == "ttc" {
-                            font_files.push(path);
+                            dir_fonts.push(path);
                         }
                     }
                 }
+                dir_fonts.sort();
+                font_files.extend(dir_fonts);
             }
         }
     }
 
-    let mut font_entries = Vec::new();
+    let mut first_font_fallback: Option<(Option<String>, Vec<u8>)> = None;
     for ff in font_files {
-        match fs::read(&ff) {
+        match read_bounded_font_file(&ff) {
             Ok(bytes) => {
                 let extracted = extract_font_family_names(&bytes);
                 for name in &extracted {
@@ -113,29 +153,40 @@ pub fn inspect_font_chain(explicit_paths: &[String]) -> Result<DiscoveredFonts, 
                     }
                 }
 
-                if let Some(cmap) = wordf::font::FontCmap::from_bytes(&bytes) {
+                let maybe_cmap = wordf::font::FontCmap::from_bytes(&bytes);
+                let should_retain = maybe_cmap.as_ref().is_some_and(|cmap| {
                     let is_explicit = !explicit_paths.is_empty();
-                    let has_basic_cjk = ['\u{4e2d}', '\u{6587}', '\u{5b57}', '\u{4f53}']
-                        .iter()
-                        .all(|&c| is_cjk_char(c) && cmap.has_glyph(c, &bytes));
+                    // Broadened East Asian probe covering Simplified/Traditional Hanzi,
+                    // Japanese Hiragana, and Korean Hangul.
+                    let has_basic_cjk = [
+                        '\u{4e2d}', // 中
+                        '\u{4f53}', // 体
+                        '\u{9ad4}', // 體
+                        '\u{3042}', // あ
+                        '\u{ac00}', // 가
+                        '\u{4e00}', // 一
+                    ]
+                    .iter()
+                    .any(|&c| is_cjk_char(c) && cmap.has_glyph(c, &bytes));
+                    is_explicit || has_basic_cjk
+                });
 
-                    if is_explicit || has_basic_cjk {
+                if should_retain {
+                    if let Some(cmap) = maybe_cmap {
                         let primary_name = extracted
                             .first()
                             .cloned()
                             .unwrap_or_else(|| "DiscoveredFont".to_string());
 
-                        df.fallback_chain
-                            .push_with_cmap(primary_name.clone(), bytes.clone(), cmap);
-
                         if df.primary_cjk_fallback.is_none() {
-                            df.primary_cjk_fallback = Some(primary_name);
+                            df.primary_cjk_fallback = Some(primary_name.clone());
                             df.primary_cjk_font_bytes = Some(bytes.clone());
                         }
+                        df.fallback_chain.push_with_cmap(primary_name, bytes, cmap);
                     }
+                } else if df.primary_cjk_fallback.is_none() && first_font_fallback.is_none() {
+                    first_font_fallback = Some((extracted.into_iter().next(), bytes));
                 }
-
-                font_entries.push((bytes, extracted));
             }
             Err(e) => {
                 eprintln!("Warning: Failed to read font file {:?}: {}", ff, e);
@@ -144,13 +195,12 @@ pub fn inspect_font_chain(explicit_paths: &[String]) -> Result<DiscoveredFonts, 
     }
 
     if df.primary_cjk_fallback.is_none() {
-        if let Some((bytes, names)) = font_entries.first() {
-            df.primary_cjk_fallback = names.first().cloned();
-            df.primary_cjk_font_bytes = Some(bytes.clone());
+        if let Some((name, bytes)) = first_font_fallback {
+            df.primary_cjk_fallback = name;
+            df.primary_cjk_font_bytes = Some(bytes);
         }
     }
 
-    df.font_bytes = font_entries.into_iter().map(|(b, _)| b).collect();
     Ok(df)
 }
 

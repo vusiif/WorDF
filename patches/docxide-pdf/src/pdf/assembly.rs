@@ -1,3 +1,5 @@
+// Modified by WorDF: patched PDF assembly for WorDF page-filtered and embedded-font exports.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use pdf_writer::{Content, Filter, Name, Pdf, Rect, Ref, Str, TextStr};

@@ -104,12 +104,11 @@ pub fn atomic_commit_rename(
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
 
-        let old_c = CString::new(old_path.as_os_str().as_bytes())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let new_c = CString::new(new_path.as_os_str().as_bytes())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
         if overwrite {
+            let old_c = CString::new(old_path.as_os_str().as_bytes())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let new_c = CString::new(new_path.as_os_str().as_bytes())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             let ret = unsafe { libc::rename(old_c.as_ptr(), new_c.as_ptr()) };
             if ret == 0 {
                 Ok(())
@@ -117,36 +116,40 @@ pub fn atomic_commit_rename(
                 Err(io::Error::last_os_error())
             }
         } else {
-            #[cfg(target_os = "linux")]
-            let ret = unsafe {
-                libc::renameat2(
-                    libc::AT_FDCWD,
-                    old_c.as_ptr(),
-                    libc::AT_FDCWD,
-                    new_c.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                )
-            };
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let old_c = CString::new(old_path.as_os_str().as_bytes())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                let new_c = CString::new(new_path.as_os_str().as_bytes())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-            #[cfg(target_os = "macos")]
-            let ret =
-                unsafe { libc::renamex_np(old_c.as_ptr(), new_c.as_ptr(), libc::RENAME_EXCL) };
+                #[cfg(target_os = "linux")]
+                let ret = unsafe {
+                    libc::renameat2(
+                        libc::AT_FDCWD,
+                        old_c.as_ptr(),
+                        libc::AT_FDCWD,
+                        new_c.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
 
-            #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-            let ret = {
-                if new_path.exists() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "destination already exists",
-                    ));
+                #[cfg(target_os = "macos")]
+                let ret =
+                    unsafe { libc::renamex_np(old_c.as_ptr(), new_c.as_ptr(), libc::RENAME_EXCL) };
+
+                if ret == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
                 }
-                unsafe { libc::rename(old_c.as_ptr(), new_c.as_ptr()) }
-            };
+            }
 
-            if ret == 0 {
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                fs::hard_link(old_path, new_path)?;
+                let _ = fs::remove_file(old_path);
                 Ok(())
-            } else {
-                Err(io::Error::last_os_error())
             }
         }
     }
@@ -222,12 +225,34 @@ pub fn atomic_commit_rename(
 pub fn commit_two_phase(
     pdf_temp: &mut TempFileGuard,
     pdf_target: &Path,
-    mut report_temp: Option<&mut TempFileGuard>,
+    report_temp: Option<&mut TempFileGuard>,
     report_target: Option<&Path>,
     overwrite: bool,
 ) -> Result<(), i32> {
+    commit_two_phase_split(
+        pdf_temp,
+        pdf_target,
+        report_temp,
+        report_target,
+        overwrite,
+        overwrite,
+    )
+}
+
+/// Execute two-phase commit with independent overwrite policies for the PDF and JSON report.
+/// Step 1: Commit PDF (`pdf_overwrite`)
+/// Step 2: Commit Report (`report_overwrite`, if requested).
+/// If Step 2 fails: PDF is PRESERVED, returns exit code 9.
+pub fn commit_two_phase_split(
+    pdf_temp: &mut TempFileGuard,
+    pdf_target: &Path,
+    mut report_temp: Option<&mut TempFileGuard>,
+    report_target: Option<&Path>,
+    pdf_overwrite: bool,
+    report_overwrite: bool,
+) -> Result<(), i32> {
     // Step 1: Commit PDF
-    if let Err(e) = atomic_commit_rename(&pdf_temp.path, pdf_target, overwrite) {
+    if let Err(e) = atomic_commit_rename(&pdf_temp.path, pdf_target, pdf_overwrite) {
         eprintln!("Error committing PDF output to {:?}: {}", pdf_target, e);
         pdf_temp.cleanup();
         if let Some(ref mut r_guard) = report_temp {
@@ -247,7 +272,7 @@ pub fn commit_two_phase(
                 "Simulated report commit failure via _WORDF_TEST_FAIL_REPORT_COMMIT",
             ))
         } else {
-            atomic_commit_rename(&r_guard.path, r_target, overwrite)
+            atomic_commit_rename(&r_guard.path, r_target, report_overwrite)
         };
 
         if let Err(e) = commit_res {
@@ -264,20 +289,36 @@ pub fn commit_two_phase(
     Ok(())
 }
 
+struct ProbeFileGuard(std::path::PathBuf);
+
+impl Drop for ProbeFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// Probe whether `dir` is on a case-insensitive filesystem (handles macOS APFS and Windows NTFS flags).
 pub fn is_dir_case_insensitive(dir: &Path) -> bool {
+    let mut rand_bytes = [0u8; 8];
+    if super::temp_file::os_random_bytes(&mut rand_bytes).is_err() {
+        return cfg!(any(target_os = "windows", target_os = "macos"));
+    }
+    use std::fmt::Write;
+    let mut rand_hex = String::with_capacity(16);
+    for b in rand_bytes {
+        let _ = write!(rand_hex, "{:02x}", b);
+    }
     let pid = std::process::id();
-    let lower = dir.join(format!(".wordf_case_probe_{}_a", pid));
-    let upper = dir.join(format!(".wordf_case_probe_{}_A", pid));
+    let lower = dir.join(format!(".wordf_case_probe_{}_{}_a", pid, rand_hex));
+    let upper = dir.join(format!(".wordf_case_probe_{}_{}_A", pid, rand_hex));
     if let Ok(f) = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&lower)
     {
+        let _guard = ProbeFileGuard(lower.clone());
         drop(f);
-        let insensitive = is_same_file(&lower, &upper);
-        let _ = fs::remove_file(&lower);
-        return insensitive;
+        return is_same_file(&lower, &upper);
     }
     cfg!(any(target_os = "windows", target_os = "macos"))
 }

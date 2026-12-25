@@ -1,16 +1,47 @@
 //! Target path validation and isolation logic.
 //! License: GPL-3.0-or-later
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::atomic::{is_dir_case_insensitive, is_same_dir, is_same_file};
+
+pub const RESUME_SIDECAR_EXT: &str = ".wordf-fingerprint";
+
+/// Compute the resume fingerprint sidecar path adjacent to an output PDF.
+pub fn resume_sidecar_path(pdf_path: &Path) -> PathBuf {
+    let mut s = pdf_path.as_os_str().to_os_string();
+    s.push(RESUME_SIDECAR_EXT);
+    PathBuf::from(s)
+}
+
+/// Collision key that uses Unicode-aware lowercase folding for valid UTF-8 on
+/// case-insensitive filesystems, while preserving exact raw `OsString` bytes
+/// for non-UTF-8 paths so invalid sequences never collapse to `\u{FFFD}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CollisionKey {
+    Utf8(String),
+    Raw(OsString),
+}
+
+pub fn collision_key(s: &OsStr, case_insensitive: bool) -> CollisionKey {
+    if case_insensitive {
+        match s.to_str() {
+            Some(valid) => CollisionKey::Utf8(valid.to_lowercase()),
+            None => CollisionKey::Raw(s.to_os_string()),
+        }
+    } else {
+        CollisionKey::Raw(s.to_os_string())
+    }
+}
 
 pub struct TargetPaths {
     pub input_path: PathBuf,
     pub output_pdf_path: PathBuf,
     pub report_json_path: Option<PathBuf>,
     pub overwrite: bool,
+    pub report_overwrite: bool,
 }
 
 pub struct ValidatedTargets {
@@ -19,6 +50,7 @@ pub struct ValidatedTargets {
     pub output_pdf_path: PathBuf,
     pub report_json_path: Option<PathBuf>,
     pub overwrite: bool,
+    pub report_overwrite: bool,
 }
 
 /// Pre-flight validation of input and output targets according to spec §§4.2–4.4 and plan review §2.2.
@@ -99,6 +131,61 @@ pub fn validate_and_isolate_targets(targets: TargetPaths) -> Result<ValidatedTar
         }
     }
 
+    // 3b. Sidecar isolation checks (<out_pdf>.wordf-fingerprint)
+    if !is_stdout {
+        let sidecar = resume_sidecar_path(pdf_path);
+        if !is_stdin {
+            if fs::metadata(&sidecar).is_ok() && is_same_file(&sidecar, input_path) {
+                eprintln!(
+                    "Error: Resume sidecar {:?} points to the same file entity as input.",
+                    sidecar
+                );
+                return Err(2);
+            }
+            check_future_target_alias(&sidecar, input_path, "resume sidecar", "input file")?;
+        }
+
+        if fs::metadata(&sidecar).is_ok() && is_same_file(&sidecar, pdf_path) {
+            eprintln!(
+                "Error: Resume sidecar {:?} points to the same file entity as PDF output.",
+                sidecar
+            );
+            return Err(2);
+        }
+        check_future_target_alias(&sidecar, pdf_path, "resume sidecar", "PDF output")?;
+
+        if let Some(ref report_path) = targets.report_json_path {
+            if fs::metadata(&sidecar).is_ok()
+                && fs::metadata(report_path).is_ok()
+                && is_same_file(&sidecar, report_path)
+            {
+                eprintln!(
+                    "Error: Resume sidecar {:?} points to the same file entity as JSON report.",
+                    sidecar
+                );
+                return Err(2);
+            }
+            check_future_target_alias(&sidecar, report_path, "resume sidecar", "JSON report")?;
+        }
+
+        if let Ok(m) = fs::symlink_metadata(&sidecar) {
+            if m.is_symlink() {
+                eprintln!(
+                    "Error: Refusing to use symlink {:?} for resume sidecar.",
+                    sidecar
+                );
+                return Err(4);
+            }
+            if m.is_dir() {
+                eprintln!(
+                    "Error: Resume sidecar path {:?} is an existing directory, not a file.",
+                    sidecar
+                );
+                return Err(4);
+            }
+        }
+    }
+
     // 4. Output PDF structure & existence checks
     if !is_stdout {
         validate_output_target(pdf_path, targets.overwrite, "PDF output").map_err(|m| {
@@ -109,10 +196,12 @@ pub fn validate_and_isolate_targets(targets: TargetPaths) -> Result<ValidatedTar
 
     // 5. Report JSON structure & existence checks (if provided)
     if let Some(ref report_path) = targets.report_json_path {
-        validate_output_target(report_path, targets.overwrite, "JSON report").map_err(|m| {
-            eprintln!("Error: {}", m);
-            4
-        })?;
+        validate_output_target(report_path, targets.report_overwrite, "JSON report").map_err(
+            |m| {
+                eprintln!("Error: {}", m);
+                4
+            },
+        )?;
     }
 
     Ok(ValidatedTargets {
@@ -120,6 +209,7 @@ pub fn validate_and_isolate_targets(targets: TargetPaths) -> Result<ValidatedTar
         output_pdf_path: targets.output_pdf_path,
         report_json_path: targets.report_json_path,
         overwrite: targets.overwrite,
+        report_overwrite: targets.report_overwrite,
     })
 }
 
@@ -232,9 +322,7 @@ pub fn check_future_target_alias(
     let same_name = if fname_a == fname_b {
         true
     } else if same_parent && is_dir_case_insensitive(parent_a) {
-        fname_a
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&fname_b.to_string_lossy())
+        collision_key(fname_a, true) == collision_key(fname_b, true)
     } else {
         false
     };

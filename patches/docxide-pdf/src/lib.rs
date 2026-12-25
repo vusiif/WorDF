@@ -1,3 +1,5 @@
+// Modified by WorDF: added page-count/page-filter conversion entry points and fallback font registration exports.
+
 mod docx;
 mod error;
 mod fonts;
@@ -7,7 +9,7 @@ mod model;
 mod pdf;
 
 pub use error::Error;
-pub use fonts::register_default_embedded_font;
+pub use fonts::{register_default_embedded_font, register_fallback_font_bytes};
 
 use std::path::Path;
 use std::time::Instant;
