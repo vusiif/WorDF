@@ -16,7 +16,8 @@ pub const MAX_IMAGE_DIMENSION: usize = 8_192;
 pub const MAX_IMAGE_PIXELS: usize = 67_108_864; // 64 Mpx (8192 x 8192)
 pub const MAX_COMPRESSION_RATIO: u64 = 100;
 
-const IMAGE_HEADER_CAPTURE_BYTES: usize = 64 * 1024;
+// Dimensions can follow long metadata (e.g. JPEG EXIF), so keep the whole image.
+const MAX_IMAGE_CAPTURE_BYTES: usize = MAX_DOCX_MEDIA_BYTES as usize;
 
 fn has_illegal_zip_path(name: &str) -> bool {
     name.split(['/', '\\']).any(|s| s == "..")
@@ -151,7 +152,7 @@ pub(crate) fn validate_docx_zip_limits(
         let entry_limit = part_limit.min(remaining_total);
 
         let mut actual_bytes: u64 = 0;
-        let mut head_buf = Vec::new();
+        let mut image_buf = Vec::new();
         let mut bounded = file.take(entry_limit.saturating_add(1));
 
         loop {
@@ -159,9 +160,9 @@ pub(crate) fn validate_docx_zip_limits(
                 Ok(0) => break,
                 Ok(n) => {
                     actual_bytes = actual_bytes.saturating_add(n as u64);
-                    if !is_xml_like && head_buf.len() < IMAGE_HEADER_CAPTURE_BYTES {
-                        let need = IMAGE_HEADER_CAPTURE_BYTES - head_buf.len();
-                        head_buf.extend_from_slice(&chunk[..n.min(need)]);
+                    if image_buf.len() < MAX_IMAGE_CAPTURE_BYTES {
+                        let need = MAX_IMAGE_CAPTURE_BYTES - image_buf.len();
+                        image_buf.extend_from_slice(&chunk[..n.min(need)]);
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -264,9 +265,9 @@ pub(crate) fn validate_docx_zip_limits(
             }
         }
 
-        // Image dimension/pixel bomb check on every non-XML entry
-        if !is_xml_like && !head_buf.is_empty() {
-            if let Ok(size) = imagesize::blob_size(&head_buf) {
+        // Image dimension/pixel bomb check on every entry, as a relationship can name any part
+        if !image_buf.is_empty() {
+            if let Ok(size) = imagesize::blob_size(&image_buf) {
                 if actual_bytes > MAX_DOCX_MEDIA_BYTES {
                     return Err(ConversionError {
                         kind: ConversionErrorKind::ResourceLimit,
@@ -422,6 +423,34 @@ mod tests {
             make_docx_with_extra(&[("custom/blob.bin", &bomb_png, CompressionMethod::Stored)]);
         let err2 = validate_docx_package(&docx_hidden).unwrap_err();
         assert_eq!(err2.kind, ConversionErrorKind::ResourceLimit);
+    }
+
+    #[test]
+    fn test_oversized_image_named_as_xml_rejected() {
+        let docx = make_docx_with_extra(&[(
+            "word/image.xml",
+            &make_png_header(10_000, 10_000),
+            CompressionMethod::Deflated,
+        )]);
+        let err = validate_docx_package(&docx).unwrap_err();
+        assert_eq!(err.kind, ConversionErrorKind::ResourceLimit);
+    }
+
+    #[test]
+    fn test_oversized_jpeg_behind_long_metadata_rejected() {
+        // Dimensions come after more than 64 KiB of APP1 segments.
+        let mut jpeg = vec![0xff, 0xd8];
+        for _ in 0..3 {
+            jpeg.extend_from_slice(&[0xff, 0xe1, 0xff, 0xff]);
+            jpeg.extend(std::iter::repeat_n(0u8, 0xffff - 2));
+        }
+        jpeg.extend_from_slice(&[0xff, 0xc0, 0x00, 0x11, 8]);
+        jpeg.extend_from_slice(&10_000u16.to_be_bytes());
+        jpeg.extend_from_slice(&10_000u16.to_be_bytes());
+        jpeg.extend_from_slice(&[3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+        let docx = make_docx_with_extra(&[("word/media/a.jpg", &jpeg, CompressionMethod::Stored)]);
+        let err = validate_docx_package(&docx).unwrap_err();
+        assert_eq!(err.kind, ConversionErrorKind::ResourceLimit);
     }
 
     #[test]

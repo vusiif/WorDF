@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed the `cargo audit` ignore list; the `zip` advisories it covered no longer apply.
 
 ### Security
+- Image dimension checks now cover images stored under an `.xml` or `.rels` name and JPEGs whose size follows more than 64 KiB of metadata.
 - DOCX packages with duplicate entry names, whether identical or differing only by ASCII case, are now rejected as `CorruptInput`.
 
 ### Security & Hardening (Round 3 Audit Phase 1)
