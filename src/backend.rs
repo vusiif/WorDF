@@ -1,7 +1,9 @@
 //! WorDF backend dispatch (DOC via rwml DOCX bridge, DOCX via docxide-pdf).
 //! License: GPL-3.0-or-later
 
-use crate::docx_adapt::adapt_docx_with_resolver_and_metadata;
+use crate::docx_adapt::{
+    adapt_docx_reporting_missing_glyphs, describe_chars, missing_glyphs_error,
+};
 use crate::{
     ConversionError, ConversionErrorKind, ConversionOptions, ConversionOutput, Diagnostic,
 };
@@ -66,8 +68,8 @@ pub fn convert_docx_route_c(
     }
 
     let mut resolver = options.font_resolver();
-    let (mut final_docx, mut cjk_count) =
-        adapt_docx_with_resolver_and_metadata(bytes, &resolver, options.metadata.as_ref())?;
+    let (mut final_docx, mut cjk_count, mut missing_glyphs) =
+        adapt_docx_reporting_missing_glyphs(bytes, &resolver, options.metadata.as_ref())?;
 
     if !crate::font::has_embedded_cjk_font()
         && cjk_count > 0
@@ -97,10 +99,11 @@ pub fn convert_docx_route_c(
                 Some(std::borrow::Cow::Borrowed(sys_bytes)),
             );
 
-            let (re_docx, re_cjk_count) =
-                adapt_docx_with_resolver_and_metadata(bytes, &resolver, options.metadata.as_ref())?;
+            let (re_docx, re_cjk_count, re_missing_glyphs) =
+                adapt_docx_reporting_missing_glyphs(bytes, &resolver, options.metadata.as_ref())?;
             final_docx = re_docx;
             cjk_count = re_cjk_count;
+            missing_glyphs = re_missing_glyphs;
         }
     }
 
@@ -131,11 +134,18 @@ pub fn convert_docx_route_c(
     let page_filter: Option<&[usize]> = None;
 
     let (pdf_bytes, raw_page_count) =
-        docxide_pdf::convert_docx_bytes_to_pdf_bytes_with_page_filter(
+        docxide_pdf::convert_docx_bytes_to_pdf_bytes_requiring_glyphs(
             final_docx.as_ref(),
             page_filter,
+            &missing_glyphs,
         )
         .map_err(|e| {
+            if let docxide_pdf::Error::MissingGlyphs(ref chars) = e {
+                let mut err = missing_glyphs_error(&resolver, chars);
+                err.message
+                    .push_str("; no other available font has them either");
+                return err;
+            }
             let msg = format!("docxide-pdf render error: {:?}", e);
             if msg.contains("out of range") {
                 ConversionError {
@@ -180,6 +190,18 @@ pub fn convert_docx_route_c(
                 ),
             });
         }
+    }
+
+    if !missing_glyphs.is_empty() {
+        warnings.push(Diagnostic {
+            code: "font.glyph_fallback".to_string(),
+            message: format!(
+                "Fallback font '{}' lacks {} characters, drawn with another font: {}",
+                fallback_name.unwrap_or("fallback font chain"),
+                missing_glyphs.len(),
+                describe_chars(&missing_glyphs)
+            ),
+        });
     }
 
     Ok(ConversionOutput {

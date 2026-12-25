@@ -91,11 +91,64 @@ fn ensure_writer<'a>(
     Ok(writer.as_mut().expect("writer initialized"))
 }
 
+/// Error for East Asian characters (`missing`) that cannot be drawn.
+pub(crate) fn missing_glyphs_error(
+    resolver: &crate::font::FontResolver,
+    missing: &[char],
+) -> ConversionError {
+    let font_desc = resolver
+        .primary_fallback_name
+        .as_deref()
+        .unwrap_or("fallback font chain");
+    ConversionError {
+        kind: ConversionErrorKind::MissingFont,
+        message: format!(
+            "Font diagnostic failure: fallback font '{}' lacks glyphs for {} East Asian characters: [{}]",
+            font_desc,
+            missing.len(),
+            describe_chars(missing)
+        ),
+    }
+}
+
+/// `'x' (U+0078), ...`, shortened after 20 characters.
+pub(crate) fn describe_chars(chars: &[char]) -> String {
+    const MAX_LISTED: usize = 20;
+    let mut listed: Vec<String> = chars
+        .iter()
+        .take(MAX_LISTED)
+        .map(|&c| format!("'{}' (U+{:04X})", c, c as u32))
+        .collect();
+    if chars.len() > MAX_LISTED {
+        listed.push(format!("and {} more", chars.len() - MAX_LISTED));
+    }
+    listed.join(", ")
+}
+
+/// Adapts the package, failing with `MissingFont` if the fallback fonts lack a character.
 pub fn adapt_docx_with_resolver_and_metadata<'a>(
     docx_bytes: &'a [u8],
     resolver: &crate::font::FontResolver,
     metadata: Option<&crate::DocumentMetadata>,
 ) -> Result<(Cow<'a, [u8]>, usize), ConversionError> {
+    let (docx, cjk_count, missing) =
+        adapt_docx_reporting_missing_glyphs(docx_bytes, resolver, metadata)?;
+    if !missing.is_empty() {
+        return Err(missing_glyphs_error(resolver, &missing));
+    }
+    Ok((docx, cjk_count))
+}
+
+/// Adapted package, its East Asian character count, and characters without a glyph.
+pub(crate) type AdaptedDocx<'a> = (Cow<'a, [u8]>, usize, Vec<char>);
+
+/// Adapts the package and also returns the characters the fallback fonts lack, in order
+/// of appearance. The renderer may still find another installed font for them.
+pub(crate) fn adapt_docx_reporting_missing_glyphs<'a>(
+    docx_bytes: &'a [u8],
+    resolver: &crate::font::FontResolver,
+    metadata: Option<&crate::DocumentMetadata>,
+) -> Result<AdaptedDocx<'a>, ConversionError> {
     let reader = Cursor::new(docx_bytes);
     let mut archive = ZipArchive::new(reader).map_err(|e| ConversionError {
         kind: ConversionErrorKind::CorruptInput,
@@ -115,6 +168,7 @@ pub fn adapt_docx_with_resolver_and_metadata<'a>(
 
     let mut writer: Option<ZipWriter<Cursor<Vec<u8>>>> = None;
     let mut total_cjk_in_package = 0;
+    let mut missing_glyphs: Vec<char> = Vec::new();
 
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(|e| ConversionError {
@@ -141,28 +195,12 @@ pub fn adapt_docx_with_resolver_and_metadata<'a>(
                 });
             }
 
-            // Glyph coverage fail-fast check using unified FontResolver
+            // Glyph coverage check using unified FontResolver
             if resolver.has_fallback() {
-                let missing_chars = resolver.find_missing_glyphs(&xml_content);
-                if !missing_chars.is_empty() {
-                    let missing_summary: Vec<String> = missing_chars
-                        .iter()
-                        .map(|&c| format!("'{}' (U+{:04X})", c, c as u32))
-                        .collect();
-                    let font_desc = resolver
-                        .primary_fallback_name
-                        .as_deref()
-                        .unwrap_or("fallback font chain");
-                    return Err(ConversionError {
-                        kind: ConversionErrorKind::MissingFont,
-                        message: format!(
-                            "Font diagnostic failure: fallback font '{}' lacks glyphs for {} East Asian characters in '{}': [{}]",
-                            font_desc,
-                            missing_chars.len(),
-                            name,
-                            missing_summary.join(", ")
-                        ),
-                    });
+                for ch in resolver.find_missing_glyphs(&xml_content) {
+                    if !missing_glyphs.contains(&ch) {
+                        missing_glyphs.push(ch);
+                    }
                 }
             }
 
@@ -291,9 +329,17 @@ pub fn adapt_docx_with_resolver_and_metadata<'a>(
             kind: ConversionErrorKind::Internal,
             message: format!("Failed to finalize adapted zip archive: {}", e),
         })?;
-        Ok((Cow::Owned(cursor.into_inner()), total_cjk_in_package))
+        Ok((
+            Cow::Owned(cursor.into_inner()),
+            total_cjk_in_package,
+            missing_glyphs,
+        ))
     } else {
-        Ok((Cow::Borrowed(docx_bytes), total_cjk_in_package))
+        Ok((
+            Cow::Borrowed(docx_bytes),
+            total_cjk_in_package,
+            missing_glyphs,
+        ))
     }
 }
 

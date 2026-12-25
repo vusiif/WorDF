@@ -24,7 +24,7 @@ pub(super) fn build_report_json(config: &SingleConfig<'_>, meta: &ReportMeta<'_>
     let is_doc = meta.input_bytes.starts_with(&wordf::format::DOC_MAGIC);
     let is_docx = meta.input_bytes.starts_with(&wordf::format::ZIP_MAGIC);
     let (fmt, b_name, b_ver) = if is_doc {
-        ("doc", "rwml+docxide-pdf", "0.1.4+0.19.0")
+        ("doc", "rwml+docxide-pdf", "0.1.5+0.19.0")
     } else if is_docx {
         ("docx", "docxide-pdf", "0.19.0")
     } else {

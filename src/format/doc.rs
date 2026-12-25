@@ -8,6 +8,21 @@ use crate::{ConversionError, ConversionErrorKind};
 pub const MAX_DOC_STREAMS: usize = 1_000;
 pub const MAX_DOC_STREAM_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 
+/// `nFib` of Word 97, the oldest binary format supported.
+const MIN_WORD97_FIB_VERSION: u16 = 0x00C1;
+
+pub(crate) fn unsupported_version_error() -> ConversionError {
+    ConversionError {
+        kind: ConversionErrorKind::UnsupportedVersion,
+        message: "Document was saved by a Word version older than Word 97, which is not supported. Open it in Word or LibreOffice and save it as DOCX.".to_string(),
+    }
+}
+
+/// True for Word 1 to 6 files stored without a CFB container.
+pub(crate) fn is_raw_legacy_word(bytes: &[u8]) -> bool {
+    matches!(bytes, [0x9B | 0x9C | 0xDB | 0xDC, 0xA5, ..])
+}
+
 /// Validate Compound File Binary (CFB/OLE) structure and WordDocument FIB.
 pub fn validate_doc_package(bytes: &[u8]) -> Result<(), ConversionError> {
     let cursor = Cursor::new(bytes);
@@ -94,6 +109,12 @@ pub fn validate_doc_package(bytes: &[u8]) -> Result<(), ConversionError> {
         });
     }
 
+    // Word 6/95 files use another layout under the same stream name.
+    let n_fib = u16::from_le_bytes([fib_header[2], fib_header[3]]);
+    if w_ident != 0xA5EC || n_fib < MIN_WORD97_FIB_VERSION {
+        return Err(unsupported_version_error());
+    }
+
     let flags = u16::from_le_bytes([fib_header[10], fib_header[11]]);
     let encrypted = (flags & 0x0100) != 0;
     let obfuscated = (flags & 0x8000) != 0;
@@ -106,4 +127,46 @@ pub fn validate_doc_package(bytes: &[u8]) -> Result<(), ConversionError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn make_doc(w_ident: u16, n_fib: u16) -> Vec<u8> {
+        let mut fib = [0u8; 64];
+        fib[..2].copy_from_slice(&w_ident.to_le_bytes());
+        fib[2..4].copy_from_slice(&n_fib.to_le_bytes());
+        let mut comp = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        let mut stream = comp.create_stream("/WordDocument").unwrap();
+        stream.write_all(&fib).unwrap();
+        drop(stream);
+        comp.into_inner().into_inner()
+    }
+
+    #[test]
+    fn test_pre_word97_reported_as_unsupported_version() {
+        for (w_ident, n_fib) in [(0xA5DC, 0x0065), (0xA5DC, 0x0068), (0xA5EC, 0x00C0)] {
+            let err = validate_doc_package(&make_doc(w_ident, n_fib)).unwrap_err();
+            assert_eq!(err.kind, ConversionErrorKind::UnsupportedVersion);
+            assert!(err.message.contains("save it as DOCX"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn test_word97_accepted_and_garbage_still_corrupt() {
+        validate_doc_package(&make_doc(0xA5EC, 0x00C1)).unwrap();
+        let err = validate_doc_package(&make_doc(0x1234, 0x00C1)).unwrap_err();
+        assert_eq!(err.kind, ConversionErrorKind::CorruptInput);
+    }
+
+    #[test]
+    fn test_raw_word2_file_reported_as_unsupported_version() {
+        let mut bytes = vec![0xDB, 0xA5, 0x2D, 0x00];
+        bytes.resize(512, 0);
+        let err =
+            crate::format::verify_and_detect_format(&bytes, crate::InputFormat::Auto).unwrap_err();
+        assert_eq!(err.kind, ConversionErrorKind::UnsupportedVersion);
+    }
 }

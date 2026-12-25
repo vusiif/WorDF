@@ -619,7 +619,7 @@ fn test_case_16_chinese_docx_unsupported_glyph_fails_fast_exit_3() {
     let input = dir.join("cjk_unsupported.docx");
     let out_pdf = dir.join("cjk_unsupported_out.pdf");
 
-    let unmapped_char = '\u{2A6D0}';
+    let unmapped_char = '\u{323AF}';
     fs::write(
         &input,
         make_test_docx(&format!("包含生僻字{}测试", unmapped_char)),
