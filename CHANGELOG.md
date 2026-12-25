@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Corrupt DOCX packages are rejected more strictly by `rwml` (entries larger than their declared size, truncated ZIP extra fields).
 
 ### Security
+- DOCX validation now measures actual decompressed bytes, rejects entries whose declared size is wrong, and checks image dimensions wherever an image is stored in the package.
 - Ported the renderer guards from the main line: bounded chart point indices, table and HTML column spans, WMF blit sizes, shadow masks, and decompressed ZIP part sizes. Crafted chart and HTML table documents no longer crash the converter.
 - East Asian character detection now also covers CJK Extensions E to I and the Compatibility Supplement.
 - DOCX packages that list the same entry name more than once are now rejected as `CorruptInput`, like names differing only by ASCII case.
