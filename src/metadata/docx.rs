@@ -534,7 +534,7 @@ pub fn inject_docx_metadata(
             kind: ConversionErrorKind::CorruptInput,
             message: format!("Error reading zip entry {}: {}", i, e),
         })?;
-        let name = file.name().to_string();
+        let name = crate::format::docx::zip_entry_name(&file)?;
 
         if name == "docProps/core.xml" {
             let existing = crate::docx_adapt::read_zip_entry_bounded(

@@ -1,3 +1,4 @@
+// Modified by WorDF: adapted theme part lookup to fallible entry names in zip 9.
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
@@ -539,7 +540,10 @@ pub(super) fn parse_theme<R: Read + Seek>(
     let script = east_asia_lang.and_then(lang_to_script).unwrap_or("Jpan");
     let bidi_script = bidi_lang.and_then(lang_to_script);
 
-    let names: Vec<String> = zip.file_names().map(|s| s.to_string()).collect();
+    let names: Vec<String> = zip
+        .file_names()
+        .filter_map(|name| name.ok().map(|name| name.into_owned()))
+        .collect();
     let xml_content = names
         .iter()
         .find(|n| n.starts_with("word/theme/") && n.ends_with(".xml"))

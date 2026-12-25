@@ -172,7 +172,7 @@ pub fn adapt_docx_with_resolver_and_metadata_stats<'a>(
             kind: ConversionErrorKind::CorruptInput,
             message: format!("Corrupt zip entry: {}", e),
         })?;
-        let name = file.name().to_string();
+        let name = crate::format::docx::zip_entry_name(&file)?;
 
         if is_text_part(&name) {
             let xml_content = read_zip_entry_string_bounded(

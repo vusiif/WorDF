@@ -151,7 +151,7 @@ fn analyze_docx_package(
             message: format!("Failed to read entry {}: {}", i, e),
         })?;
 
-        let name = file.name().to_string();
+        let name = crate::format::docx::zip_entry_name(&file)?;
 
         if name.starts_with("word/media/") {
             media_count += 1;

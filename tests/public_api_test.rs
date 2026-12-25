@@ -572,3 +572,78 @@ fn test_p1_16_compat_entrypoints_reject_encrypted_and_oversized() {
         .expect_err("Legacy compat entrypoint must reject encrypted inputs");
     assert!(err.contains("Encrypted") || err.contains("password"));
 }
+
+/// Build a DOCX with one extra entry whose stored name is `raw_name`, byte for byte.
+fn make_docx_with_raw_entry_name(raw_name: &[u8]) -> Vec<u8> {
+    // Written as ASCII first, then patched in the local and central headers (names carry no CRC).
+    let placeholder = "@".repeat(raw_name.len());
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut buf);
+        let opt = SimpleFileOptions::default();
+        for (name, body) in [
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            ),
+            (
+                "word/document.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#,
+            ),
+            (placeholder.as_str(), "extra"),
+        ] {
+            writer.start_file(name, opt).unwrap();
+            writer.write_all(body.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    let mut docx = buf.into_inner();
+    let positions: Vec<usize> = docx
+        .windows(raw_name.len())
+        .enumerate()
+        .filter(|(_, window)| *window == placeholder.as_bytes())
+        .map(|(pos, _)| pos)
+        .collect();
+    assert_eq!(
+        positions.len(),
+        2,
+        "expected local and central header names"
+    );
+    for pos in positions {
+        docx[pos..pos + raw_name.len()].copy_from_slice(raw_name);
+    }
+    docx
+}
+
+#[test]
+fn test_consumer_non_utf8_entry_names_still_checked() {
+    // Names that are not UTF-8 must not slip past the path checks.
+    for raw_name in [
+        b"../evil\xff.xml".as_slice(),
+        b"/evil\xff.xml".as_slice(),
+        b"C:evil\xff.xml".as_slice(),
+    ] {
+        let docx = make_docx_with_raw_entry_name(raw_name);
+        let err = convert(&docx, &ConversionOptions::default())
+            .expect_err("unsafe non-UTF-8 entry name must be rejected");
+        assert_eq!(err.kind, ConversionErrorKind::CorruptInput);
+        assert!(
+            err.message.contains("Illegal path traversal"),
+            "unexpected message: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn test_consumer_harmless_non_utf8_entry_name_converts() {
+    let docx = make_docx_with_raw_entry_name(b"word/extra\xff.bin");
+    let output = convert(&docx, &ConversionOptions::default())
+        .expect("harmless non-UTF-8 entry name must not block conversion");
+    assert!(output.pdf.starts_with(b"%PDF-"));
+}

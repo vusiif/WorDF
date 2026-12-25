@@ -80,7 +80,7 @@ pub(crate) fn validate_docx_zip_limits(
             message: format!("Corrupted entry header in DOCX ZIP: {}", e),
         })?;
 
-        let name = file.name().to_string();
+        let name = zip_entry_name(&file)?;
 
         // Path traversal / unsafe path check (segment-based, allows benign "fig..1.png")
         if has_illegal_zip_path(&name) {
@@ -312,6 +312,18 @@ pub(crate) fn validate_docx_zip_limits(
     }
 
     Ok(())
+}
+
+/// An entry's name, or a `CorruptInput` error when it cannot be decoded.
+pub(crate) fn zip_entry_name<R: Read>(
+    file: &zip::read::ZipFile<'_, R>,
+) -> Result<String, ConversionError> {
+    file.name()
+        .map(|name| name.into_owned())
+        .map_err(|e| ConversionError {
+            kind: ConversionErrorKind::CorruptInput,
+            message: format!("Undecodable zip entry name: {}", e),
+        })
 }
 
 #[cfg(test)]
