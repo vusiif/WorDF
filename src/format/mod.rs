@@ -65,6 +65,7 @@ pub fn verify_and_detect_format(
 
     let detected = match detect_format_magic(bytes) {
         Some(fmt) => fmt,
+        None if doc::is_raw_legacy_word(bytes) => return Err(doc::unsupported_version_error()),
         None => {
             return Err(ConversionError {
                 kind: ConversionErrorKind::UnsupportedFormat,

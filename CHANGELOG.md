@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Characters the CJK fallback font lacks are now drawn with another installed font and reported as a `font.glyph_fallback` warning. Conversion fails with `MissingFont` only when no available font has the character.
+- Characters missing from a run's font can now come from several fallback fonts instead of one, including SimSun-ExtB and MingLiU-ExtB for rare Han characters.
+- Files from Word versions older than Word 97 are now reported as `UnsupportedVersion` with a hint to save as DOCX, instead of `CorruptInput` or `UnsupportedFormat`.
+
 ### Dependencies
 - Upgraded `zip` to 9.x in both `wordf` and the vendored `docxide-pdf`, and `rwml` to 0.1.5, leaving a single `zip` version in the lockfile.
 - Removed the `cargo audit` ignore list; the `zip` advisories it covered no longer apply.

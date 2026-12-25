@@ -46,11 +46,11 @@ match convert(input_docx_bytes, &options) {
 
 ### Typed Error Classifications (`ConversionErrorKind`)
 - `UnsupportedFormat`: Non-Word inputs (RTF, HTML, plain text, spreadsheets).
-- `UnsupportedVersion`: Legacy or unsupported Word versions.
+- `UnsupportedVersion`: Files saved by Word versions older than Word 97 (e.g. Word 6/95).
 - `Encrypted`: Password-protected or encrypted documents.
 - `CorruptInput`: Damaged ZIP/CFB containers or invalid FIB blocks.
 - `ResourceLimit`: Defensible resource limits exceeded (size, entries, decompression ratio, image resolution).
-- `MissingFont`: Font lacks required CJK glyphs (fail-fast diagnostic).
+- `MissingFont`: No available font has a required CJK glyph (fail-fast diagnostic).
 - `UnsupportedCapability`: Requested capability is not supported.
 - `PageOutOfRange`: Requested page selection is empty, invalid, duplicated, or out of range.
 - `BackendFailure`: Low-level rendering failure or 0-page PDF output.
@@ -173,7 +173,7 @@ When converting documents with East Asian / CJK text, font resolution follows a 
 
 ### Character Coverage & Fail-Fast Guarantee
 - **Covered Range**: China National Standard GB 2312-80 (6,763 simplified Chinese characters), General Standard Chinese Characters List (通用规范汉字表 8,105 characters), ASCII, standard punctuation, and Latin symbols.
-- **Fail-Fast Diagnostic**: WorDF pre-flights every text run against the font's Unicode CMap (Format 4 and Format 12). If a document contains characters not supported by the active font, WorDF immediately halts with a typed `MissingFont` error (CLI exit code 3) detailing the missing characters, ensuring no characters are silently dropped.
+- **Fail-Fast Diagnostic**: WorDF pre-flights every text run against the font's Unicode CMap (Format 4 and Format 12). Characters the active font lacks are drawn with another installed font and reported as a `font.glyph_fallback` warning. If no available font has a character, WorDF halts before layout with a typed `MissingFont` error (CLI exit code 3) listing the missing characters, ensuring no characters are silently dropped.
 
 ---
 

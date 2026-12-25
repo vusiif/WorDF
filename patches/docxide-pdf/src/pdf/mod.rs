@@ -39,7 +39,7 @@ use crate::model::{
 use crate::fonts::font_key;
 use assembly::{HeadingEntry, assemble_pdf_pages};
 use color::{fill_rgb, stroke_segment};
-use fonts::collect_and_register_fonts;
+use fonts::{collect_and_register_fonts, undrawable_chars};
 use footnotes::{footnote_height, render_endnotes_inline, render_page_footnotes};
 use header_footer::{
     HfPageContext, compute_effective_margin_bottom, effective_slot_top, render_header_footer,
@@ -4447,6 +4447,14 @@ pub fn render_with_page_filter(
     doc: &Document,
     page_filter: Option<&[usize]>,
 ) -> Result<(Vec<u8>, usize), Error> {
+    render_requiring_glyphs(doc, page_filter, &[])
+}
+
+pub fn render_requiring_glyphs(
+    doc: &Document,
+    page_filter: Option<&[usize]>,
+    required: &[char],
+) -> Result<(Vec<u8>, usize), Error> {
     let debug_wrap = std::env::var("DOCXIDE_DEBUG_WRAP").is_ok();
     let t0 = std::time::Instant::now();
     let mut pdf = Pdf::new();
@@ -4461,6 +4469,10 @@ pub fn render_with_page_filter(
     let pages_id = alloc();
 
     let (seen_fonts, font_order) = collect_and_register_fonts(doc, &mut pdf, &mut alloc);
+    let undrawable = undrawable_chars(&seen_fonts, required);
+    if !undrawable.is_empty() {
+        return Err(Error::MissingGlyphs(undrawable));
+    }
     let smartart_font_key = font_order.first().map(|s| s.as_str()).unwrap_or("");
     let t_fonts = t0.elapsed();
 

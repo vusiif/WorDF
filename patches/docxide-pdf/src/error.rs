@@ -8,6 +8,8 @@ pub enum Error {
     Pdf(String),
     Io(std::io::Error),
     RenamedEnvVar(String),
+    /// Characters the caller requires that no available font can draw.
+    MissingGlyphs(Vec<char>),
 }
 
 impl fmt::Display for Error {
@@ -18,6 +20,7 @@ impl fmt::Display for Error {
             Error::Xml(e) => write!(f, "XML error: {e}"),
             Error::Pdf(e) => write!(f, "PDF error: {e}"),
             Error::Io(e) => write!(f, "IO error: {e}"),
+            Error::MissingGlyphs(chars) => write!(f, "no available font can draw {chars:?}"),
             Error::RenamedEnvVar(old) => write!(
                 f,
                 "{old} is no longer read; rename it to {}",

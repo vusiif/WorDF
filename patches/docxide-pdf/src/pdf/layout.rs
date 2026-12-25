@@ -6,6 +6,7 @@ use pdf_writer::types::TextRenderingMode;
 use pdf_writer::{Content, Name, Rect, Str};
 
 use crate::fonts::{FontEntry, encode_as_gids, font_key_buf, to_winansi_bytes};
+use crate::pdf::fonts::{glyph_fallbacks, has_glyph};
 use crate::model::{
     Alignment, FormCheckbox, LineSpacing, Paragraph, ParagraphBorder, Run, TabAlignment, TabStop,
     TextFill, TextOutline, TextShadow, VertAlign,
@@ -3975,11 +3976,13 @@ pub(super) fn render_paragraph_lines(
 
                 // Per-character font fallback: if some chars are missing
                 // from the primary font, split into segments and render
-                // missing chars with the CJK fallback font.
+                // missing chars with the first fallback font that has them.
                 let has_missing = primary_entry.is_some_and(|e| !e.missing_chars.is_empty());
-                let fallback_entry = has_missing
-                    .then(|| seen_fonts.get("__glyph_fallback"))
-                    .flatten();
+                let fallbacks = if has_missing {
+                    glyph_fallbacks(seen_fonts)
+                } else {
+                    Vec::new()
+                };
 
                 if let Some(entry) = primary_entry.filter(|_| chunk.rtl_glyphs) {
                     // ponytail: no CJK-fallback glyphs or kerning in right-to-left chunks
@@ -3991,14 +3994,13 @@ pub(super) fn render_paragraph_lines(
                         effective_cs,
                         boundary_space,
                     );
-                } else if let (Some(primary), Some(fallback)) = (primary_entry, fallback_entry) {
-                    let fallback_gids = fallback.char_to_gid.as_ref();
+                } else if let Some(primary) = primary_entry.filter(|_| !fallbacks.is_empty()) {
                     // A segment of the chunk in its own font, or in the fallback
                     // font when its characters are missing from the primary one.
-                    let show_seg = |content: &mut Content, seg: &[char], in_fallback: bool| {
+                    let show_seg = |content: &mut Content, seg: &[char], font: Option<usize>| {
                         let seg: String = seg.iter().collect();
-                        if in_fallback {
-                            if let Some(map) = fallback_gids {
+                        if let Some(fallback) = font.map(|i| fallbacks[i]) {
+                            if let Some(map) = fallback.char_to_gid.as_ref() {
                                 content
                                     .set_font(Name(fallback.pdf_name.as_bytes()), chunk.font_size);
                                 content.show(Str(&encode_as_gids(&seg, map)));
@@ -4012,19 +4014,24 @@ pub(super) fn render_paragraph_lines(
                     };
                     // Split text into runs of primary vs fallback chars
                     let mut seg_start = 0;
-                    let mut in_fallback = false;
+                    let mut seg_font = None;
                     let chars: Vec<char> = chunk.text.chars().collect();
                     for (i, &ch) in chars.iter().enumerate() {
-                        let needs_fb = primary.missing_chars.contains(&ch);
+                        let font = primary.missing_chars.contains(&ch).then(|| {
+                            fallbacks
+                                .iter()
+                                .position(|e| has_glyph(e, ch))
+                                .unwrap_or(0)
+                        });
                         if i == 0 {
-                            in_fallback = needs_fb;
-                        } else if needs_fb != in_fallback {
-                            show_seg(content, &chars[seg_start..i], in_fallback);
+                            seg_font = font;
+                        } else if font != seg_font {
+                            show_seg(content, &chars[seg_start..i], seg_font);
                             seg_start = i;
-                            in_fallback = needs_fb;
+                            seg_font = font;
                         }
                     }
-                    show_seg(content, &chars[seg_start..], in_fallback);
+                    show_seg(content, &chars[seg_start..], seg_font);
                     if boundary_space {
                         content.show(Str(&encode_text_for_pdf(
                             " ",

@@ -488,6 +488,46 @@ fn register_math_font(
     seen_fonts.insert(MATH_FONT_KEY.to_string(), entry);
 }
 
+/// Keys of the fonts that draw characters missing from a run's own font. One font
+/// rarely has them all (a rare Han character and a checkbox need two), so each
+/// takes what the ones before it lack.
+const GLYPH_FALLBACK_KEYS: [&str; 4] = [
+    "__glyph_fallback",
+    "__glyph_fallback2",
+    "__glyph_fallback3",
+    "__glyph_fallback4",
+];
+
+pub(super) fn glyph_fallbacks(seen_fonts: &HashMap<String, FontEntry>) -> Vec<&FontEntry> {
+    GLYPH_FALLBACK_KEYS
+        .iter()
+        .filter_map(|key| seen_fonts.get(*key))
+        .collect()
+}
+
+pub(super) fn has_glyph(entry: &FontEntry, ch: char) -> bool {
+    entry
+        .char_to_gid
+        .as_ref()
+        .is_some_and(|map| map.contains_key(&ch))
+}
+
+/// The characters of `required` that some run uses but no registered font can draw.
+pub(super) fn undrawable_chars(
+    seen_fonts: &HashMap<String, FontEntry>,
+    required: &[char],
+) -> Vec<char> {
+    let fallbacks = glyph_fallbacks(seen_fonts);
+    required
+        .iter()
+        .copied()
+        .filter(|ch| {
+            seen_fonts.values().any(|e| e.missing_chars.contains(ch))
+                && !fallbacks.iter().any(|e| has_glyph(e, *ch))
+        })
+        .collect()
+}
+
 pub(super) fn collect_and_register_fonts(
     doc: &Document,
     pdf: &mut Pdf,
@@ -604,10 +644,16 @@ pub(super) fn collect_and_register_fonts(
     for entry in seen_fonts.values() {
         all_missing_cjk.extend(&entry.missing_chars);
     }
-    if !all_missing_cjk.is_empty() {
-        let fallback_key = "__glyph_fallback".to_string();
+    for (i, key) in GLYPH_FALLBACK_KEYS.iter().enumerate() {
+        if all_missing_cjk.is_empty() {
+            break;
+        }
+        let (fallback_font_name, coverage) = crate::fonts::rescue_fonts(&all_missing_cjk);
+        if i > 0 && coverage == 0 {
+            break;
+        }
+        let fallback_key = key.to_string();
         let pdf_name = format!("F{}", font_order.len() + 1);
-        let fallback_font_name = crate::fonts::rescue_fonts(&all_missing_cjk);
         let ctx = FontContext {
             embedded_fonts: &doc.embedded_fonts,
             font_table: &doc.font_table,
@@ -625,15 +671,17 @@ pub(super) fn collect_and_register_fonts(
             &ctx,
         );
         font_order.push(fallback_key.clone());
+        // What this font lacks is left for the next one.
+        let uncovered = entry.missing_chars.clone();
         seen_fonts.insert(fallback_key, entry);
 
         // Copy fallback char widths into each primary font so layout uses correct widths
         if let Some(fb_widths) = seen_fonts
-            .get("__glyph_fallback")
+            .get(*key)
             .and_then(|e| e.char_widths_1000.clone())
         {
-            for entry in seen_fonts.values_mut() {
-                if entry.missing_chars.is_empty() {
+            for (name, entry) in seen_fonts.iter_mut() {
+                if entry.missing_chars.is_empty() || GLYPH_FALLBACK_KEYS.contains(&name.as_str()) {
                     continue;
                 }
                 let widths = entry.char_widths_1000.get_or_insert_with(HashMap::new);
@@ -644,6 +692,7 @@ pub(super) fn collect_and_register_fonts(
                 }
             }
         }
+        all_missing_cjk = uncovered;
     }
 
     if seen_fonts.is_empty() {

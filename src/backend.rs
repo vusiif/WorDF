@@ -3,7 +3,9 @@
 
 use std::sync::Once;
 
-use crate::docx_adapt::adapt_docx_with_resolver_and_metadata_stats;
+use crate::docx_adapt::{
+    adapt_docx_with_resolver_and_metadata_stats, describe_chars, missing_glyphs_error,
+};
 use crate::{
     ConversionError, ConversionErrorKind, ConversionOptions, ConversionOutput, Diagnostic,
 };
@@ -116,9 +118,10 @@ pub fn convert_docx_route_c(
     }
 
     let (pdf_bytes, raw_page_count) =
-        docxide_pdf::convert_docx_bytes_to_pdf_bytes_with_page_filter(
+        docxide_pdf::convert_docx_bytes_to_pdf_bytes_requiring_glyphs(
             adapt.docx.as_ref(),
             options.pages.as_deref(),
+            &adapt.missing_glyphs,
         )
         .map_err(|e| match e {
             docxide_pdf::Error::InvalidDocx(_)
@@ -127,6 +130,12 @@ pub fn convert_docx_route_c(
                 kind: ConversionErrorKind::CorruptInput,
                 message: format!("docxide-pdf input error: {}", e),
             },
+            docxide_pdf::Error::MissingGlyphs(ref chars) => {
+                let mut err = missing_glyphs_error(&resolver, chars);
+                err.message
+                    .push_str("; no other available font has them either");
+                err
+            }
             docxide_pdf::Error::Pdf(ref m)
                 if m.contains("out of range")
                     || m.contains("empty page filter")
@@ -173,6 +182,18 @@ pub fn convert_docx_route_c(
                 ),
             });
         }
+    }
+
+    if !adapt.missing_glyphs.is_empty() {
+        warnings.push(Diagnostic {
+            code: "font.glyph_fallback".to_string(),
+            message: format!(
+                "Fallback font '{}' lacks {} characters, drawn with another font: {}",
+                fallback_name.unwrap_or("fallback font chain"),
+                adapt.missing_glyphs.len(),
+                describe_chars(&adapt.missing_glyphs)
+            ),
+        });
     }
 
     Ok(ConversionOutput {

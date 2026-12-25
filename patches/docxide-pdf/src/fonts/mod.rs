@@ -402,6 +402,10 @@ const SYMBOL_FALLBACK_FONTS: &[&str] = &[
     "DejaVu Sans",
 ];
 
+/// Windows' faces for Han characters beyond the Basic Multilingual Plane, which
+/// SimSun and Microsoft YaHei leave out. Only used to rescue single characters.
+const HAN_EXTENSION_FONTS: &[&str] = &["SimSun-ExtB", "MingLiU-ExtB"];
+
 /// Word's face for a missing font with no usable altName: Cambria for a roman
 /// family or no fontTable entry at all, Calibri for every other family. Panose,
 /// pitch and the theme fonts play no part; local and online exports agree
@@ -761,8 +765,9 @@ fn glyph_coverage(name: &str, chars: &HashSet<char>) -> usize {
 /// (Word rescues per character too: kanji missing from Batang came out in
 /// MS Mincho, and a missing ☑ comes from the linked symbol face). The
 /// best-covering candidate leads and the rest follow in list order,
-/// semicolon-separated so `register_font` tries each in turn.
-pub(crate) fn rescue_fonts(missing: &HashSet<char>) -> String {
+/// semicolon-separated so `register_font` tries each in turn. Also returns how
+/// many of the characters the leader covers.
+pub(crate) fn rescue_fonts(missing: &HashSet<char>) -> (String, usize) {
     let script = script_of_chars(missing.iter().copied());
     let has_cjk = missing
         .iter()
@@ -773,6 +778,7 @@ pub(crate) fn rescue_fonts(missing: &HashSet<char>) -> String {
         // Hangul/kana gaps take the sans default (맑은 고딕 / MS Gothic); Han-only
         // gaps lead with MS Mincho, see `cjk_fallback_fonts`.
         candidates.extend(cjk_fallback_fonts(script, script == CjkScript::Unknown));
+        candidates.extend(HAN_EXTENSION_FONTS);
     }
     candidates.extend(extra_names.iter().map(String::as_str));
     // Symbols (☑, □, ✓) are not CJK: Word draws them from the linked symbol
@@ -790,10 +796,11 @@ pub(crate) fn rescue_fonts(missing: &HashSet<char>) -> String {
         }
     }
     let lead = candidates[best.1];
-    std::iter::once(lead)
+    let names = std::iter::once(lead)
         .chain(candidates.iter().copied().filter(|n| *n != lead))
         .collect::<Vec<_>>()
-        .join(";")
+        .join(";");
+    (names, best.0)
 }
 
 pub(crate) fn register_font(

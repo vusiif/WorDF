@@ -43,8 +43,19 @@ pub fn convert_docx_bytes_to_pdf_bytes_with_page_filter(
     input: &[u8],
     page_filter: Option<&[usize]>,
 ) -> Result<(Vec<u8>, usize), Error> {
+    convert_docx_bytes_to_pdf_bytes_requiring_glyphs(input, page_filter, &[])
+}
+
+/// Like [`convert_docx_bytes_to_pdf_bytes_with_page_filter`], but fails with
+/// [`Error::MissingGlyphs`] before layout if the document uses a character of
+/// `required` that no available font can draw, instead of leaving it blank.
+pub fn convert_docx_bytes_to_pdf_bytes_requiring_glyphs(
+    input: &[u8],
+    page_filter: Option<&[usize]>,
+    required: &[char],
+) -> Result<(Vec<u8>, usize), Error> {
     reject_old_env_vars()?;
-    pdf::render_with_page_filter(&docx::parse_bytes(input)?, page_filter)
+    pdf::render_requiring_glyphs(&docx::parse_bytes(input)?, page_filter, required)
 }
 
 /// The variables lost their old `DOCXSIDE_` prefix; failing loudly beats silently

@@ -303,7 +303,7 @@ fn test_consumer_embedded_font_cmap_coverage_and_fail_fast() {
     }
 
     // A character outside the font's coverage must fail fast during DOCX conversion
-    let unmapped_char = '\u{2A6D0}';
+    let unmapped_char = '\u{323AF}';
     assert!(!cmap.has_glyph(unmapped_char, font_bytes));
 
     let docx_unmapped = make_test_docx(&format!("正常文本与生僻字{}", unmapped_char));
@@ -666,4 +666,31 @@ fn test_consumer_reject_docx_duplicate_entry_names() {
             err.message
         );
     }
+}
+
+/// Characters the embedded font lacks are drawn with other installed fonts, one per
+/// character if need be; a character nobody has still fails the conversion.
+#[test]
+#[cfg(all(windows, feature = "embedded-cjk-font"))]
+fn test_missing_glyphs_drawn_with_other_installed_fonts() {
+    // U+7A82 is in SimSun, U+2A6D0 only in SimSun-ExtB.
+    let fonts = std::path::Path::new(r"C:\Windows\Fonts");
+    if !fonts.join("simsun.ttc").exists() || !fonts.join("simsunb.ttf").exists() {
+        eprintln!("skipped: SimSun or SimSun-ExtB is not installed");
+        return;
+    }
+    let options = ConversionOptions::default();
+    let out = convert(&make_test_docx("护栏\u{7A82}固\u{2A6D0}"), &options).unwrap();
+    let warning = out
+        .warnings
+        .iter()
+        .find(|w| w.code == "font.glyph_fallback")
+        .expect("must warn about substituted glyphs");
+    assert!(warning.message.contains("U+7A82"), "{}", warning.message);
+    assert!(warning.message.contains("U+2A6D0"), "{}", warning.message);
+
+    let err = convert(&make_test_docx("护栏\u{7A82}固\u{323AF}"), &options).unwrap_err();
+    assert_eq!(err.kind, ConversionErrorKind::MissingFont);
+    assert!(err.message.contains("U+323AF"), "{}", err.message);
+    assert!(!err.message.contains("U+7A82"), "{}", err.message);
 }
