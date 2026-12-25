@@ -1,6 +1,7 @@
 //! Office Open XML (DOCX) ZIP container pre-flight validation.
 //! License: GPL-3.0-or-later
 
+use std::collections::HashSet;
 use std::io::{Cursor, ErrorKind, Read};
 use zip::{CompressionMethod, ZipArchive};
 
@@ -68,11 +69,22 @@ pub(crate) fn validate_docx_zip_limits(
         });
     }
 
+    // `ZipArchive` keeps only one of several identically named entries, so the
+    // per-entry check below cannot see exact duplicates.
+    if archive.has_duplicate_names() {
+        return Err(ConversionError {
+            kind: ConversionErrorKind::CorruptInput,
+            message: "Duplicate ZIP entry: package lists the same part name more than once"
+                .to_string(),
+        });
+    }
+
     let mut has_content_types = false;
     let mut has_document_xml = false;
     let mut has_rels = false;
     let mut total_uncompressed: u64 = 0;
     let mut chunk = [0u8; 8192];
+    let mut seen_names: HashSet<String> = HashSet::with_capacity(entry_count);
 
     for i in 0..entry_count {
         let file = archive.by_index(i).map_err(|e| ConversionError {
@@ -87,6 +99,15 @@ pub(crate) fn validate_docx_zip_limits(
             return Err(ConversionError {
                 kind: ConversionErrorKind::CorruptInput,
                 message: format!("Illegal path traversal attempt in ZIP entry: '{}'", name),
+            });
+        }
+
+        // OOXML part names are case-insensitive (ASCII), so these are duplicates too
+        let lower_name = name.to_ascii_lowercase();
+        if !seen_names.insert(lower_name.clone()) {
+            return Err(ConversionError {
+                kind: ConversionErrorKind::CorruptInput,
+                message: format!("Duplicate ZIP entry (case-insensitive): '{}'", name),
             });
         }
 
@@ -110,7 +131,6 @@ pub(crate) fn validate_docx_zip_limits(
         let compressed_size = file.compressed_size();
         let compression = file.compression();
 
-        let lower_name = name.to_ascii_lowercase();
         let is_main_xml = lower_name == "word/document.xml";
         let is_aux_xml =
             !is_main_xml && (lower_name.ends_with(".xml") || lower_name.ends_with(".rels"));

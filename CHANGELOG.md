@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Upgraded `zip` to 9.x in both `wordf` and the vendored `docxide-pdf`, and `rwml` to 0.1.5, leaving a single `zip` version in the lockfile.
 - Removed the `cargo audit` ignore list; the `zip` advisories it covered no longer apply.
 
+### Security
+- DOCX packages with duplicate entry names, whether identical or differing only by ASCII case, are now rejected as `CorruptInput`.
+
 ### Security & Hardening (Round 3 Audit Phase 1)
 - **Sidecar & `--resume` Safety**:
   - Isolated `<output.pdf>.wordf-fingerprint` sidecars in pre-flight target validation (single & batch), rejected symlinks, and switched sidecar writes to atomic exclusive temp files (`0600` on Unix / `share_mode(0)` on Windows).
