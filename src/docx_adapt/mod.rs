@@ -237,8 +237,7 @@ pub fn adapt_docx_with_resolver_and_metadata<'a>(
                     w,
                     &name,
                     new_core.as_bytes(),
-                    SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Stored),
+                    SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
                 )?;
                 replaced_core = true;
                 continue;

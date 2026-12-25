@@ -131,7 +131,10 @@ fn probe_os_standard_fonts() -> Option<(String, Vec<u8>)> {
     scan_dirs_for_cjk_font(&dirs, true)
 }
 
-fn scan_dirs_for_cjk_font(dirs: &[PathBuf], require_cjk_filename: bool) -> Option<(String, Vec<u8>)> {
+fn scan_dirs_for_cjk_font(
+    dirs: &[PathBuf],
+    require_cjk_filename: bool,
+) -> Option<(String, Vec<u8>)> {
     let mut stack: Vec<(PathBuf, usize)> = dirs
         .iter()
         .filter(|d| d.is_dir())
@@ -269,8 +272,8 @@ mod tests {
         buf.extend_from_slice(&[0u8; 6]); // searchRange, entrySelector, rangeShift
 
         let cmap_offset = 12 + 2 * 16; // 44
-        // Minimal Format 4 cmap:
-        // header (4) + encoding record (8) + format 4 subtable (32) = 44 bytes
+                                       // Minimal Format 4 cmap:
+                                       // header (4) + encoding record (8) + format 4 subtable (32) = 44 bytes
         let mut cmap = Vec::new();
         cmap.extend_from_slice(&0u16.to_be_bytes()); // version
         cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
@@ -288,11 +291,11 @@ mod tests {
         cmap.extend_from_slice(&4u16.to_be_bytes()); // searchRange
         cmap.extend_from_slice(&1u16.to_be_bytes()); // entrySelector
         cmap.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
-        // endCodes
+                                                     // endCodes
         cmap.extend_from_slice(&0x005Au16.to_be_bytes()); // 'Z'
         cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
         cmap.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
-        // startCodes
+                                                     // startCodes
         cmap.extend_from_slice(&0x0041u16.to_be_bytes()); // 'A'
         cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
         // idDelta: 'A' (65) -> gid 1 => delta = -64
@@ -346,9 +349,17 @@ mod tests {
 
     #[test]
     fn test_cjk_keyword_filter() {
-        assert!(has_cjk_font_keyword(Path::new("/usr/share/fonts/NotoSansCJK-Regular.ttc")));
-        assert!(has_cjk_font_keyword(Path::new("/usr/share/fonts/wqy-zenhei.ttc")));
-        assert!(has_cjk_font_keyword(Path::new("/usr/share/fonts/LXGWWenKai-Regular.ttf")));
-        assert!(!has_cjk_font_keyword(Path::new("/usr/share/fonts/Lato-Regular.ttf")));
+        assert!(has_cjk_font_keyword(Path::new(
+            "/usr/share/fonts/NotoSansCJK-Regular.ttc"
+        )));
+        assert!(has_cjk_font_keyword(Path::new(
+            "/usr/share/fonts/wqy-zenhei.ttc"
+        )));
+        assert!(has_cjk_font_keyword(Path::new(
+            "/usr/share/fonts/LXGWWenKai-Regular.ttf"
+        )));
+        assert!(!has_cjk_font_keyword(Path::new(
+            "/usr/share/fonts/Lato-Regular.ttf"
+        )));
     }
 }

@@ -90,7 +90,11 @@ fn zlib_stored(raw: &[u8]) -> Vec<u8> {
     let mut offset = 0;
     while offset < raw.len() {
         let chunk_len = (raw.len() - offset).min(65535);
-        let is_final = if offset + chunk_len == raw.len() { 1u8 } else { 0u8 };
+        let is_final = if offset + chunk_len == raw.len() {
+            1u8
+        } else {
+            0u8
+        };
         out.push(is_final);
         let len_u16 = chunk_len as u16;
         let nlen_u16 = !len_u16;
@@ -206,9 +210,21 @@ fn make_simple_docx(paragraphs: &[&str]) -> Vec<u8> {
     );
     let ct = default_content_types("");
     build_docx_from_parts(&[
-        ("[Content_Types].xml", ct.as_bytes(), CompressionMethod::Deflated),
-        ("_rels/.rels", default_root_rels().as_bytes(), CompressionMethod::Deflated),
-        ("word/document.xml", doc_xml.as_bytes(), CompressionMethod::Deflated),
+        (
+            "[Content_Types].xml",
+            ct.as_bytes(),
+            CompressionMethod::Deflated,
+        ),
+        (
+            "_rels/.rels",
+            default_root_rels().as_bytes(),
+            CompressionMethod::Deflated,
+        ),
+        (
+            "word/document.xml",
+            doc_xml.as_bytes(),
+            CompressionMethod::Deflated,
+        ),
     ])
 }
 
@@ -253,9 +269,21 @@ fn make_tables_pages_cjk_docx() -> Vec<u8> {
     );
     let ct = default_content_types("");
     build_docx_from_parts(&[
-        ("[Content_Types].xml", ct.as_bytes(), CompressionMethod::Deflated),
-        ("_rels/.rels", default_root_rels().as_bytes(), CompressionMethod::Deflated),
-        ("word/document.xml", doc_xml.as_bytes(), CompressionMethod::Deflated),
+        (
+            "[Content_Types].xml",
+            ct.as_bytes(),
+            CompressionMethod::Deflated,
+        ),
+        (
+            "_rels/.rels",
+            default_root_rels().as_bytes(),
+            CompressionMethod::Deflated,
+        ),
+        (
+            "word/document.xml",
+            doc_xml.as_bytes(),
+            CompressionMethod::Deflated,
+        ),
     ])
 }
 
@@ -299,10 +327,26 @@ fn make_multi_image_large_docx() -> Vec<u8> {
     );
     let ct = default_content_types("");
     build_docx_from_parts(&[
-        ("[Content_Types].xml", ct.as_bytes(), CompressionMethod::Deflated),
-        ("_rels/.rels", default_root_rels().as_bytes(), CompressionMethod::Deflated),
-        ("word/_rels/document.xml.rels", rels.as_bytes(), CompressionMethod::Deflated),
-        ("word/document.xml", doc_xml.as_bytes(), CompressionMethod::Deflated),
+        (
+            "[Content_Types].xml",
+            ct.as_bytes(),
+            CompressionMethod::Deflated,
+        ),
+        (
+            "_rels/.rels",
+            default_root_rels().as_bytes(),
+            CompressionMethod::Deflated,
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            rels.as_bytes(),
+            CompressionMethod::Deflated,
+        ),
+        (
+            "word/document.xml",
+            doc_xml.as_bytes(),
+            CompressionMethod::Deflated,
+        ),
         ("word/media/image1.png", &img1, CompressionMethod::Deflated),
         ("word/media/image2.png", &img2, CompressionMethod::Deflated),
         ("word/media/image3.png", &img3, CompressionMethod::Deflated),
@@ -352,7 +396,10 @@ fn make_chart_aux_heavy_docx() -> Vec<u8> {
         chart_xml.push_str(
             "</c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>",
         );
-        owned_parts.push((format!("word/charts/chart{}.xml", i), chart_xml.into_bytes()));
+        owned_parts.push((
+            format!("word/charts/chart{}.xml", i),
+            chart_xml.into_bytes(),
+        ));
 
         let chart_rels = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -743,7 +790,8 @@ fn bench_phase2_stage_quantification() {
             (p, false)
         }
         _ => {
-            let p = std::env::temp_dir().join(format!("wordf_perf_stage_bench_{}", std::process::id()));
+            let p =
+                std::env::temp_dir().join(format!("wordf_perf_stage_bench_{}", std::process::id()));
             fs::create_dir_all(&p).expect("create temp bench dir");
             (p, true)
         }

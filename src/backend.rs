@@ -74,7 +74,9 @@ pub fn convert_docx_route_c(
         && !resolver.has_fallback()
         && resolver.primary_fallback_name.is_none()
     {
-        if let Some((sys_name, sys_bytes)) = crate::font::system::discover_system_cjk_fallback_cached() {
+        if let Some((sys_name, sys_bytes)) =
+            crate::font::system::discover_system_cjk_fallback_cached()
+        {
             let mut reg_names = crate::font::extract_font_family_names(sys_bytes);
             if !reg_names.iter().any(|n| n.eq_ignore_ascii_case(sys_name)) {
                 reg_names.insert(0, sys_name.to_string());
