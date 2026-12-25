@@ -34,6 +34,16 @@ pub fn validate_docx_package(bytes: &[u8]) -> Result<(), ConversionError> {
         });
     }
 
+    // `ZipArchive` keeps only one of several identically named entries, so the
+    // per-entry check below cannot see exact duplicates.
+    if archive.has_duplicate_names() {
+        return Err(ConversionError {
+            kind: ConversionErrorKind::CorruptInput,
+            message: "Duplicate ZIP entry: package lists the same part name more than once"
+                .to_string(),
+        });
+    }
+
     let mut has_content_types = false;
     let mut has_document_xml = false;
     let mut has_rels = false;

@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Corrupt DOCX packages are rejected more strictly by `rwml` (entries larger than their declared size, truncated ZIP extra fields).
 
 ### Security
+- DOCX packages that list the same entry name more than once are now rejected as `CorruptInput`, like names differing only by ASCII case.
 - Removed the `cargo audit` ignore list; the `zip` advisories it covered no longer apply.
 
 ## [1.1.0] - 2026-11-26

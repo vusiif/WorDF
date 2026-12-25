@@ -832,3 +832,23 @@ fn test_consumer_harmless_non_utf8_entry_name_converts() {
         .expect("harmless non-UTF-8 entry name must not block conversion");
     assert!(output.pdf.starts_with(b"%PDF-"));
 }
+
+#[test]
+fn test_consumer_reject_docx_duplicate_entry_names() {
+    // Readers disagree on which copy wins, so the same file could show different text.
+    for raw_name in [
+        b"word/DOCUMENT.xml".as_slice(), // differs from the main part only by ASCII case
+        b"word/document.xml".as_slice(), // exact duplicate, which `ZipArchive` collapses to one
+    ] {
+        let docx = make_docx_with_raw_entry_name(raw_name);
+        let err = convert(&docx, &ConversionOptions::default())
+            .expect_err("DOCX with duplicate entry names must be rejected");
+        assert_eq!(err.kind, ConversionErrorKind::CorruptInput);
+        assert!(
+            err.message.contains("Duplicate ZIP entry"),
+            "unexpected message for {:?}: {}",
+            String::from_utf8_lossy(raw_name),
+            err.message
+        );
+    }
+}
