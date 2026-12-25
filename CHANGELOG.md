@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Upgraded `zip` to 9.x in both `wordf` and the vendored `docxide-pdf`, and `rwml` to 0.1.5, leaving a single `zip` version in the lockfile.
+- Corrupt DOCX packages are rejected more strictly by `rwml` (entries larger than their declared size, truncated ZIP extra fields).
+
+### Security
+- Removed the `cargo audit` ignore list; the `zip` advisories it covered no longer apply.
+
 ## [1.1.0] - 2026-11-26
 
 ### Added

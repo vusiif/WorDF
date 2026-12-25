@@ -601,7 +601,7 @@ fn toss_validate_package_sim(bytes: &[u8]) -> Result<(), String> {
         let mut entry = archive
             .by_index(index)
             .map_err(|e| format!("Invalid DOCX entry: {e}"))?;
-        let name = sanitize_zip_path_sim(entry.name())?;
+        let name = sanitize_zip_path_sim(&entry.name().map_err(|e| e.to_string())?)?;
         if !names.insert(name.to_ascii_lowercase()) {
             return Err("DOCX conversion package has duplicate part names".to_string());
         }

@@ -46,7 +46,7 @@ pub fn validate_docx_package(bytes: &[u8]) -> Result<(), ConversionError> {
             message: format!("Corrupted entry header in DOCX ZIP: {}", e),
         })?;
 
-        let name = file.name().to_string();
+        let name = zip_entry_name(&file)?;
 
         // Path traversal and drive-letter check
         if name.contains("..")
@@ -223,4 +223,16 @@ pub fn validate_docx_package(bytes: &[u8]) -> Result<(), ConversionError> {
     }
 
     Ok(())
+}
+
+/// An entry's name, or a `CorruptInput` error when it cannot be decoded.
+pub(crate) fn zip_entry_name<R: std::io::Read>(
+    file: &zip::read::ZipFile<'_, R>,
+) -> Result<String, ConversionError> {
+    file.name()
+        .map(|name| name.into_owned())
+        .map_err(|e| ConversionError {
+            kind: ConversionErrorKind::CorruptInput,
+            message: format!("Undecodable zip entry name: {}", e),
+        })
 }

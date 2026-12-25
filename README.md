@@ -11,7 +11,7 @@ WorDF is licensed under the GNU General Public License v3.0 or later (GPL-3.0-or
 ## Architecture & Core Conversion Routes
 
 WorDF performs conversion without depending on LibreOffice, Microsoft Office, or external cloud services:
-- **Binary DOC (Word 97–2003)**: Parsed via `rwml` 0.1.4, bridged into OOXML DOCX, and rendered to PDF via `docxide-pdf` (Route B, preview-grade layout).
+- **Binary DOC (Word 97–2003)**: Parsed via `rwml` 0.1.5, bridged into OOXML DOCX, and rendered to PDF via `docxide-pdf` (Route B, preview-grade layout).
 - **OOXML DOCX**: Rendered directly to PDF via vendor-patched `docxide-pdf` 0.19.0 (Route C).
 
 ---

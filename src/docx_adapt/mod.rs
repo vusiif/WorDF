@@ -80,7 +80,7 @@ fn ensure_writer<'a>(
                 kind: ConversionErrorKind::CorruptInput,
                 message: format!("Corrupt zip entry: {}", e),
             })?;
-            let prev_name = prev.name().to_string();
+            let prev_name = crate::format::docx::zip_entry_name(&prev)?;
             w.raw_copy_file(prev).map_err(|e| ConversionError {
                 kind: ConversionErrorKind::Internal,
                 message: format!("Failed to raw-copy entry '{}': {}", prev_name, e),
@@ -121,7 +121,7 @@ pub fn adapt_docx_with_resolver_and_metadata<'a>(
             kind: ConversionErrorKind::CorruptInput,
             message: format!("Corrupt zip entry: {}", e),
         })?;
-        let name = file.name().to_string();
+        let name = crate::format::docx::zip_entry_name(&file)?;
         let uncompressed_size = file.size() as usize;
 
         if is_text_part(&name) {
