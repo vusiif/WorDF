@@ -44,37 +44,6 @@ pub fn detect_format(bytes: &[u8]) -> InputFormat {
     }
 }
 
-pub fn convert_route_a_doc_rwml(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
-    convert_route_a_doc_rwml_with_fonts(bytes, &[])
-}
-
-pub fn convert_route_a_doc_rwml_with_fonts(
-    bytes: &[u8],
-    fonts: &[Vec<u8>],
-) -> Result<(Vec<u8>, Vec<String>), String> {
-    guard_doc_input(bytes)?;
-
-    let document = rwml::Document::open(bytes).map_err(|e| format!("rwml open error: {:?}", e))?;
-    let rendered = rwml::try_render_pdf_with_fonts_and_report(&document.model(), fonts)
-        .map_err(|e| format!("rwml render error: {:?}", e))?;
-
-    let mut warnings: Vec<String> = rendered
-        .report
-        .warnings
-        .into_iter()
-        .map(|w| format!("{:?}", w))
-        .collect();
-
-    if rendered.pdf.len() < 1500 && !document.model().blocks.is_empty() {
-        warnings.push(
-            "Route A diagnostic: PDF page stream appears empty or text-less (potential ICU4X complex script segmentation model missing or unconfigured font stack)"
-                .to_string(),
-        );
-    }
-
-    Ok((rendered.pdf, warnings))
-}
-
 pub fn convert_route_b_doc_bridge(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
     convert_route_b_doc_bridge_with_fallback(bytes, None, &[])
 }

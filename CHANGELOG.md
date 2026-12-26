@@ -13,8 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Files from Word versions older than Word 97 are now reported as `UnsupportedVersion` with a hint to save as DOCX, instead of `CorruptInput` or `UnsupportedFormat`.
 
 ### Dependencies
+- Upgraded WorDF's direct `cfb` dependency to 0.17.0.
 - Upgraded `zip` to 9.x in both `wordf` and the vendored `docxide-pdf`, and `rwml` to 0.1.5, leaving a single `zip` version in the lockfile.
 - Removed the `cargo audit` ignore list; the `zip` advisories it covered no longer apply.
+
+### Removed
+- **Breaking:** Removed `compat::convert_route_a_doc_rwml` and `compat::convert_route_a_doc_rwml_with_fonts` because the legacy PDF renderer can abort the process on malformed DOC files. Use `wordf::convert` or the corresponding `compat::convert_route_b_doc_bridge*` function for DOC-to-PDF conversion.
 
 ### Security
 - Image dimension checks now cover images stored under an `.xml` or `.rels` name and JPEGs whose size follows more than 64 KiB of metadata.
