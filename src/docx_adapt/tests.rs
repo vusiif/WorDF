@@ -55,11 +55,12 @@ fn build_zip_from_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
 fn test_raw_copy_unmodified_binary_entry() {
     let test_payload = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake_image_bytes_here";
     let input_zip = build_zip_from_entries(&[
+        ("word/media/image1.png", test_payload),
         (
             "word/document.xml",
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>中文</w:t></w:r></w:p></w:body></w:document>"#.as_bytes(),
         ),
-        ("word/media/image1.png", test_payload),
+        ("word/media/image2.bin", b"trailing media"),
     ]);
 
     let (adapted_zip, count) =
@@ -67,17 +68,42 @@ fn test_raw_copy_unmodified_binary_entry() {
             .expect("Adaptation must succeed");
 
     assert_eq!(count, 2);
+    assert!(matches!(adapted_zip, Cow::Owned(_)));
 
     let mut archive = ZipArchive::new(Cursor::new(adapted_zip.as_ref())).unwrap();
-    let mut media_file = archive
-        .by_name("word/media/image1.png")
-        .expect("media entry must exist");
-    let mut extracted = Vec::new();
-    media_file.read_to_end(&mut extracted).unwrap();
     assert_eq!(
-        extracted, test_payload,
-        "Raw-copied binary stream must be 100% identical"
+        archive.file_names().map(Result::unwrap).collect::<Vec<_>>(),
+        [
+            "word/media/image1.png",
+            "word/document.xml",
+            "word/media/image2.bin"
+        ]
     );
+    for (path, expected) in [
+        ("word/media/image1.png", test_payload.as_slice()),
+        ("word/media/image2.bin", b"trailing media".as_slice()),
+    ] {
+        let mut media_file = archive.by_name(path).unwrap();
+        let mut extracted = Vec::new();
+        media_file.read_to_end(&mut extracted).unwrap();
+        assert_eq!(extracted, expected);
+    }
+}
+
+#[test]
+fn test_unchanged_docx_borrows_input() {
+    let input_zip = build_zip_from_entries(&[
+        (
+            "word/document.xml",
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#,
+        ),
+        ("word/media/image.bin", b"unchanged media"),
+    ]);
+    let (adapted_zip, count) = adapt_docx_cjk_in_memory(&input_zip, Some("SimSun"), &[]).unwrap();
+    assert!(
+        matches!(adapted_zip, Cow::Borrowed(bytes) if std::ptr::eq(bytes, input_zip.as_slice()))
+    );
+    assert_eq!(count, 0);
 }
 
 #[test]
