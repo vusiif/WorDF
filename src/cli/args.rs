@@ -21,6 +21,7 @@ pub struct CliArgs {
     pub font_path: Option<PathBuf>,
     pub font_paths: Vec<PathBuf>,
     pub jobs: Option<usize>,
+    pub memory_budget: Option<u64>,
     pub recursive: bool,
     pub strict: bool,
     pub analyze: bool,
@@ -42,6 +43,7 @@ impl std::fmt::Debug for CliArgs {
             .field("report_json", &self.report_json)
             .field("font_paths", &self.font_paths)
             .field("jobs", &self.jobs)
+            .field("memory_budget", &self.memory_budget)
             .field("recursive", &self.recursive)
             .field("strict", &self.strict)
             .field("analyze", &self.analyze)
@@ -241,6 +243,19 @@ pub fn parse_cli_args() -> Result<CliArgs, i32> {
                 }
             };
             parsed.jobs = Some(jobs_val);
+        } else if arg_str == "--max-memory" {
+            i += 1;
+            let budget = args
+                .get(i)
+                .and_then(|arg| arg.to_str())
+                .and_then(|arg| arg.parse::<u64>().ok())
+                .and_then(|mib| mib.checked_mul(1024 * 1024))
+                .filter(|&bytes| bytes != 0);
+            let Some(budget) = budget else {
+                eprintln!("Error: --max-memory requires a positive, representable size in MiB.");
+                return Err(2);
+            };
+            parsed.memory_budget = Some(budget);
         } else if arg_str == "-r" || arg_str == "--recursive" {
             parsed.recursive = true;
         } else if arg_str == "-q" || arg_str == "--quiet" {

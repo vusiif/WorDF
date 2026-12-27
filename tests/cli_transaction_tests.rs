@@ -66,6 +66,46 @@ fn setup_test_sandbox(name: &str) -> PathBuf {
 }
 
 #[test]
+fn test_batch_memory_budget_cli() {
+    let directory = setup_test_sandbox("batch_memory_budget");
+    let input = directory.join("input");
+    let output = directory.join("output");
+    fs::create_dir(&input).unwrap();
+    let first = input.join("first.docx");
+    fs::write(&first, make_test_docx("First scheduled document")).unwrap();
+    fs::write(input.join("second.docx"), make_test_docx("Second document")).unwrap();
+
+    // The budget is smaller than either estimate. Both documents must still run.
+    let result = Command::new(get_bin_path())
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .args(["--jobs", "4", "--max-memory", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for name in ["first.pdf", "second.pdf"] {
+        assert!(fs::read(output.join(name)).unwrap().starts_with(b"%PDF-"));
+    }
+
+    let result = Command::new(get_bin_path())
+        .arg(&first)
+        .arg("-o")
+        .arg(directory.join("single.pdf"))
+        .args(["--max-memory", "128"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("only supported for batch"));
+    assert!(!directory.join("single.pdf").exists());
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn test_case_1_input_output_alias_rejected() {
     let bin = get_bin_path();
     let dir = setup_test_sandbox("case1");

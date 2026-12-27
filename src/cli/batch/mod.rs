@@ -4,6 +4,7 @@
 
 pub mod paths;
 mod report;
+mod schedule;
 pub mod worker;
 
 pub use paths::{create_and_validate_batch_plan, discover_word_documents_ext, MAX_BATCH_WORKERS};
@@ -11,11 +12,12 @@ pub use paths::{create_and_validate_batch_plan, discover_word_documents_ext, MAX
 #[cfg(test)]
 pub use paths::compute_output_pdf_path;
 use report::commit_batch_report;
+use schedule::Schedule;
 use worker::{execute_batch_item, BatchTaskResult};
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -33,6 +35,7 @@ pub struct BatchConfig {
     pub strict: bool,
     pub resume: bool,
     pub jobs: Option<usize>,
+    pub memory_budget: Option<u64>,
     pub quiet: bool,
     pub verbose: bool,
 }
@@ -48,7 +51,10 @@ pub struct BatchSummary {
 }
 
 /// Executes parallel batch conversion of all documents in the input directory.
-pub fn run_batch_conversion(config: &BatchConfig) -> Result<BatchSummary, i32> {
+pub fn run_batch_conversion(
+    config: &BatchConfig,
+    interrupted: &AtomicBool,
+) -> Result<BatchSummary, i32> {
     let t_start = Instant::now();
 
     if !config.output_dir.exists() {
@@ -117,6 +123,9 @@ pub fn run_batch_conversion(config: &BatchConfig) -> Result<BatchSummary, i32> {
         if let Some(ref rep_path) = config.report_json {
             commit_batch_report(rep_path, allow_rep_overwrite, &summary, Vec::new())?;
         }
+        if interrupted.load(Ordering::Relaxed) {
+            return Err(7);
+        }
         return Ok(summary);
     }
 
@@ -141,7 +150,13 @@ pub fn run_batch_conversion(config: &BatchConfig) -> Result<BatchSummary, i32> {
         );
     }
 
-    let next_index = AtomicUsize::new(0);
+    if let Some(budget) = config.memory_budget.filter(|_| config.verbose) {
+        eprintln!(
+            "[verbose] Batch scheduling memory budget: {} MiB.",
+            budget / (1024 * 1024)
+        );
+    }
+    let schedule = Schedule::new(&plan.items, config.memory_budget, interrupted);
     let succeeded_count = AtomicUsize::new(0);
     let failed_count = AtomicUsize::new(0);
     let skipped_count = AtomicUsize::new(0);
@@ -150,57 +165,56 @@ pub fn run_batch_conversion(config: &BatchConfig) -> Result<BatchSummary, i32> {
 
     std::thread::scope(|s| {
         for _ in 0..worker_count {
-            s.spawn(|| loop {
-                let idx = next_index.fetch_add(1, Ordering::Relaxed);
-                if idx >= total {
-                    break;
-                }
-                let item_plan = &plan_items[idx];
-                let in_path = &item_plan.input_path;
-                let out_pdf = item_plan.output_pdf_path.clone();
+            s.spawn(|| {
+                while let Some(slot) = schedule.next() {
+                    let idx = slot.index;
+                    let item_plan = &plan_items[idx];
+                    let in_path = &item_plan.input_path;
+                    let out_pdf = item_plan.output_pdf_path.clone();
 
-                match execute_batch_item(in_path, out_pdf, config) {
-                    BatchTaskResult::Succeeded {
-                        item,
-                        total_ms,
-                        pages,
-                        out_pdf,
-                    } => {
-                        succeeded_count.fetch_add(1, Ordering::Relaxed);
-                        items.lock().unwrap().push(item);
-                        if config.verbose {
-                            eprintln!(
-                                "[verbose] [{}/{}] Converted {:?} -> {:?} ({} pages, {:.2}ms)",
-                                idx + 1,
-                                total,
-                                in_path.file_name().unwrap_or_default(),
-                                out_pdf.file_name().unwrap_or_default(),
-                                pages,
-                                total_ms
-                            );
+                    match execute_batch_item(in_path, out_pdf, config) {
+                        BatchTaskResult::Succeeded {
+                            item,
+                            total_ms,
+                            pages,
+                            out_pdf,
+                        } => {
+                            succeeded_count.fetch_add(1, Ordering::Relaxed);
+                            items.lock().unwrap().push(item);
+                            if config.verbose {
+                                eprintln!(
+                                    "[verbose] [{}/{}] Converted {:?} -> {:?} ({} pages, {:.2}ms)",
+                                    idx + 1,
+                                    total,
+                                    in_path.file_name().unwrap_or_default(),
+                                    out_pdf.file_name().unwrap_or_default(),
+                                    pages,
+                                    total_ms
+                                );
+                            }
                         }
-                    }
-                    BatchTaskResult::Skipped { item } => {
-                        skipped_count.fetch_add(1, Ordering::Relaxed);
-                        if config.verbose {
-                            let reason = if config.resume {
-                                "target PDF is up-to-date"
-                            } else {
-                                "output already exists"
-                            };
-                            eprintln!(
-                                "[verbose] [{}/{}] Skipped {:?} ({})",
-                                idx + 1,
-                                total,
-                                in_path.file_name().unwrap_or_default(),
-                                reason
-                            );
+                        BatchTaskResult::Skipped { item } => {
+                            skipped_count.fetch_add(1, Ordering::Relaxed);
+                            if config.verbose {
+                                let reason = if config.resume {
+                                    "target PDF is up-to-date"
+                                } else {
+                                    "output already exists"
+                                };
+                                eprintln!(
+                                    "[verbose] [{}/{}] Skipped {:?} ({})",
+                                    idx + 1,
+                                    total,
+                                    in_path.file_name().unwrap_or_default(),
+                                    reason
+                                );
+                            }
+                            items.lock().unwrap().push(item);
                         }
-                        items.lock().unwrap().push(item);
-                    }
-                    BatchTaskResult::Failed { item } => {
-                        failed_count.fetch_add(1, Ordering::Relaxed);
-                        items.lock().unwrap().push(item);
+                        BatchTaskResult::Failed { item } => {
+                            failed_count.fetch_add(1, Ordering::Relaxed);
+                            items.lock().unwrap().push(item);
+                        }
                     }
                 }
             });
@@ -210,13 +224,16 @@ pub fn run_batch_conversion(config: &BatchConfig) -> Result<BatchSummary, i32> {
     let succeeded = succeeded_count.load(Ordering::Relaxed);
     let failed = failed_count.load(Ordering::Relaxed);
     let skipped = skipped_count.load(Ordering::Relaxed);
+    let completed = succeeded + failed + skipped;
+    let cancelled = total - completed;
     let elapsed_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
     if !config.quiet {
-        eprintln!(
-            "WorDF: Batch conversion complete. Total: {}, Succeeded: {}, Failed: {}, Skipped: {} (Elapsed: {:.2}ms)",
-            total, succeeded, failed, skipped, elapsed_ms
-        );
+        if cancelled > 0 {
+            eprintln!("WorDF: Batch cancelled. Total: {total}, Succeeded: {succeeded}, Failed: {failed}, Skipped: {skipped}, Cancelled: {cancelled} (Elapsed: {elapsed_ms:.2}ms)");
+        } else {
+            eprintln!("WorDF: Batch conversion complete. Total: {total}, Succeeded: {succeeded}, Failed: {failed}, Skipped: {skipped} (Elapsed: {elapsed_ms:.2}ms)");
+        }
     }
 
     let summary = BatchSummary {
@@ -228,11 +245,22 @@ pub fn run_batch_conversion(config: &BatchConfig) -> Result<BatchSummary, i32> {
     };
 
     if let Some(ref rep_path) = config.report_json {
-        let collected_items = items.into_inner().unwrap();
+        let mut collected_items = items.into_inner().unwrap();
+        // The scheduler claims a contiguous prefix and all claimed work has settled.
+        collected_items.extend(plan_items[completed..].iter().map(|item| BatchItemReport {
+            input_path: item.input_path.to_string_lossy().into_owned(),
+            output_path: item.output_pdf_path.to_string_lossy().into_owned(),
+            status: "cancelled".to_owned(),
+            page_count: 0,
+            elapsed_ms: 0.0,
+            error: None,
+        }));
         commit_batch_report(rep_path, allow_rep_overwrite, &summary, collected_items)?;
     }
 
-    if failed > 0 {
+    if cancelled > 0 || interrupted.load(Ordering::Relaxed) {
+        Err(7)
+    } else if failed > 0 {
         Err(1)
     } else {
         Ok(summary)

@@ -7,10 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Target release: `2.0.0`. See [Migrating from 1.1](README.md#migrating-from-11) for Rust API changes.
+
+### Added
+- `--max-memory <MiB>` optionally limits batch concurrency using estimated memory costs. Documents that exceed the budget or cannot be estimated run alone.
+- Ctrl+C stops scheduling new batch tasks, lets active tasks finish their output transactions, and exits with code 7. Requested JSON reports include pending files as `cancelled`.
+
 ### Changed
 - Characters the CJK fallback font lacks are now drawn with another installed font and reported as a `font.glyph_fallback` warning. Conversion fails with `MissingFont` only when no available font has the character.
 - Characters missing from a run's font can now come from several fallback fonts instead of one, including SimSun-ExtB and MingLiU-ExtB for rare Han characters.
 - Files from Word versions older than Word 97 are now reported as `UnsupportedVersion` with a hint to save as DOCX, instead of `CorruptInput` or `UnsupportedFormat`.
+- DOCX adaptation returns the original package without rebuilding the ZIP when document parts and metadata need no changes.
 
 ### Dependencies
 - Upgraded WorDF's direct `cfb` dependency to 0.17.0.

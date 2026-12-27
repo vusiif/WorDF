@@ -23,6 +23,18 @@ fn main() {
     };
 
     let input_path = args.input_path.take().unwrap();
+    let batch_mode = input_path.is_dir();
+    if args.memory_budget.is_some() && (!batch_mode || args.analyze) {
+        eprintln!("Error: --max-memory is only supported for batch directory conversion.");
+        process::exit(2);
+    }
+    if batch_mode && !args.analyze {
+        if let Err(error) = cli::interrupt::install() {
+            if !args.quiet {
+                eprintln!("Warning: Could not install the batch cancellation handler: {error}");
+            }
+        }
+    }
 
     // Font discovery & multi-tiered fallback chain
     let discovered_fonts = match inspect_font_chain(&args.font_paths) {
@@ -94,7 +106,7 @@ fn main() {
     };
 
     // Route: Directory Batch Conversion
-    if input_path.is_dir() {
+    if batch_mode {
         if output_path.as_os_str() == "-" {
             eprintln!("Error: Cannot output to stdout '-' in batch directory mode.");
             process::exit(2);
@@ -109,10 +121,11 @@ fn main() {
             strict: args.strict,
             resume: args.resume,
             jobs: args.jobs,
+            memory_budget: args.memory_budget,
             quiet: args.quiet,
             verbose: args.verbose,
         };
-        match run_batch_conversion(&batch_config) {
+        match run_batch_conversion(&batch_config, &cli::interrupt::REQUESTED) {
             Ok(_) => process::exit(0),
             Err(code) => process::exit(code),
         }

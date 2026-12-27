@@ -44,6 +44,26 @@ match convert(input_docx_bytes, &options) {
 }
 ```
 
+### Migrating from 1.1
+
+WorDF 2.0 removes `wordf::compat::convert_route_a_doc_rwml` and `wordf::compat::convert_route_a_doc_rwml_with_fonts`. Use the DOC-to-DOCX bridge through `wordf::convert` for Word 97–2003 documents. The result exposes the PDF in `output.pdf` and structured diagnostics in `output.warnings`.
+
+```rust
+use wordf::{convert, ConversionError, ConversionOptions, ConversionOutput, InputFormat};
+
+fn convert_doc(bytes: &[u8]) -> Result<ConversionOutput, ConversionError> {
+    let options = ConversionOptions {
+        format: InputFormat::Doc,
+        ..Default::default()
+    };
+    convert(bytes, &options)
+}
+```
+
+To carry over explicit font settings, use `ConversionOptions::available_font_names`, `fallback_font_name`, or `fallback_font_bytes` as appropriate. The `wordf::compat::convert_route_b_doc_bridge*` functions also return the PDF and string warnings as a tuple.
+
+Update exhaustive matches on `ConversionErrorKind` to handle `UnsupportedVersion`. It identifies documents older than Word 97. Save those documents as DOCX in a compatible editor before conversion.
+
 ### Typed Error Classifications (`ConversionErrorKind`)
 - `UnsupportedFormat`: Non-Word inputs (RTF, HTML, plain text, spreadsheets).
 - `UnsupportedVersion`: Files saved by Word versions older than Word 97 (e.g. Word 6/95).
@@ -91,6 +111,7 @@ wordf --version
 - `--report-json <path>`: Optional path to write a machine-readable JSON execution report (`-` rejected).
 - `--font-path <path>`: Optional local font file or directory for offline font injection (repeatable or comma-separated).
 - `-j, --jobs <N>`: Worker thread count for batch directory conversion (default: logical CPU count, capped at `16`, zero external dependencies).
+- `--max-memory <MiB>`: Optional batch scheduling budget in MiB. WorDF estimates the memory needed by each DOCX from its package size, uncompressed parts, and image dimensions, and schedules work within that estimate and the `--jobs` limit. A document that exceeds the budget or cannot be estimated, such as a legacy DOC or encrypted DOCX, runs alone. Actual process memory can exceed the estimate.
 - `-q, --quiet`: Suppress all diagnostic warnings on stderr.
 - `-v, --verbose`: Print detailed phase timings, font policy, and progress diagnostics to stderr.
 - `-h, --help`: Display help and exit (written to `stdout`).
@@ -99,6 +120,8 @@ wordf --version
 ### Standard Streams Contract
 - During normal file conversion, **`stdout` remains completely empty (0 bytes written)**.
 - All diagnostics, errors, and warning logs are written strictly to **`stderr`**.
+
+Press Ctrl+C to stop a batch from starting more documents. Active conversions finish their output transactions before WorDF exits. A requested JSON report includes unstarted files with `status: "cancelled"` and a `cancelled` summary count. Run the same batch with `--resume` to reuse valid completed PDFs.
 
 ### Stable Exit Codes
 | Exit Code | Meaning | Destination PDF State |
@@ -110,7 +133,7 @@ wordf --version
 | **4** | File I/O, parent directory missing, existing file without `--overwrite`, symlink target | Not committed |
 | **5** | Corrupt or invalid Word container / stream | Not committed |
 | **6** | Defensible resource budget exceeded (size, entries, ratio, pixels) | Not committed |
-| **7** | User cancellation (reserved) | Not committed |
+| **7** | Batch cancelled by the user | Completed PDFs are preserved |
 | **8** | Internal backend failure, zero-page PDF output | Not committed |
 | **9** | PDF(s) committed successfully, but the requested JSON report commit failed (single-file and batch routes) | **Committed** |
 

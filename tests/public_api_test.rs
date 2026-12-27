@@ -396,6 +396,49 @@ fn test_consumer_pages_slice_export_api() {
 }
 
 #[test]
+fn test_consumer_word97_doc_fixture() {
+    let options = ConversionOptions {
+        format: InputFormat::Doc,
+        ..Default::default()
+    };
+    let result = convert(include_bytes!("fixtures/word97.doc"), &options)
+        .expect("Word 97–2003 document must convert through the DOCX bridge");
+
+    assert!(result.pdf.starts_with(b"%PDF-"));
+    assert_eq!(result.page_count, 1);
+    assert!(result
+        .warnings
+        .iter()
+        .any(|warning| warning.code == "layout.approximate"));
+}
+
+#[test]
+fn test_consumer_word_encrypted_docx_fixture() {
+    let bytes = include_bytes!("fixtures/word-encrypted.docx");
+    for password in [None, Some("wrong-fixture-password")] {
+        let options = ConversionOptions {
+            password: password.map(str::to_owned),
+            ..Default::default()
+        };
+        let error = convert(bytes, &options).expect_err("a valid document password is required");
+        assert_eq!(error.kind, ConversionErrorKind::Encrypted);
+    }
+
+    let options = ConversionOptions {
+        password: Some("WorDF-fixture-2.0".to_owned()),
+        fallback_font_name: Some(wordf::font::EMBEDDED_CJK_FONT_NAME.to_owned()),
+        fallback_font_bytes: Some(
+            include_bytes!("../assets/fonts/LXGWWenKaiLite-Regular.ttf").to_vec(),
+        ),
+        ..Default::default()
+    };
+    let result = convert(bytes, &options).expect("Word-encrypted DOCX must decrypt and convert");
+
+    assert!(result.pdf.starts_with(b"%PDF-"));
+    assert_eq!(result.page_count, 1);
+}
+
+#[test]
 fn test_consumer_encrypted_docx_roundtrip_api() {
     let docx = make_test_docx("Secret Document Protected Content");
     let password = "TopSecretPassword2026!";

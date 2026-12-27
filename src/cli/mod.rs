@@ -6,6 +6,7 @@ pub mod args;
 pub mod batch;
 pub mod discovery;
 pub mod help;
+pub mod interrupt;
 pub mod password;
 pub mod resume;
 pub mod single;

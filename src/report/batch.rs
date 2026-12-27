@@ -67,6 +67,17 @@ pub fn format_batch_report_json(data: &BatchReportData) -> String {
         items_json.push_str("  ]");
     }
 
+    let cancelled = data
+        .items
+        .iter()
+        .filter(|item| item.status == "cancelled")
+        .count();
+    let cancelled_json = if cancelled > 0 {
+        format!("\n    \"cancelled\": {cancelled},")
+    } else {
+        String::new()
+    };
+
     format!(
         r#"{{
   "schema_version": 1,
@@ -79,7 +90,7 @@ pub fn format_batch_report_json(data: &BatchReportData) -> String {
     "total": {},
     "succeeded": {},
     "failed": {},
-    "skipped": {},
+    "skipped": {},{}
     "elapsed_ms": {:.1}
   }},
   "items": {}
@@ -91,6 +102,7 @@ pub fn format_batch_report_json(data: &BatchReportData) -> String {
         data.succeeded,
         data.failed,
         data.skipped,
+        cancelled_json,
         sanitize_finite_f64(data.elapsed_ms),
         items_json
     )

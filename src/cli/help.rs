@@ -47,6 +47,7 @@ pub fn print_help() {
     println!(
         "  -j, --jobs <N>            Worker threads for batch conversion (default: logical CPUs)"
     );
+    println!("      --max-memory <MiB>    Estimated memory budget for concurrent batch jobs");
     println!("  -r, --recursive           Recursively scan subdirectories in batch conversion");
     println!("  -q, --quiet               Suppress all diagnostic warnings on stderr");
     println!("  -v, --verbose             Print detailed phase timings and diagnostics to stderr");
