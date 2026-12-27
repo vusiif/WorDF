@@ -105,6 +105,123 @@ fn test_batch_memory_budget_cli() {
     let _ = fs::remove_dir_all(&directory);
 }
 
+#[cfg(unix)]
+#[test]
+fn test_batch_sigint_preserves_completed_pdfs_and_resumes() {
+    use std::time::{Duration, Instant};
+
+    let directory = setup_test_sandbox("batch_sigint");
+    let input = directory.join("input");
+    let output = directory.join("output");
+    let interrupted_report = directory.join("interrupted.json");
+    let resumed_report = directory.join("resumed.json");
+    let stderr_path = directory.join("interrupted.stderr");
+    let first_pdf = output.join("sample-0.pdf");
+    let first_sidecar = output.join("sample-0.pdf.wordf-fingerprint");
+    let font =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/fonts/LXGWWenKaiLite-Regular.ttf");
+    let fixture = include_bytes!("fixtures/word-encrypted.docx");
+    let document_count = 8;
+
+    fs::create_dir(&input).unwrap();
+    for index in 0..document_count {
+        fs::write(input.join(format!("sample-{index}.docx")), fixture).unwrap();
+    }
+
+    let command = || {
+        let mut command = Command::new(get_bin_path());
+        command
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .args([
+                "-j",
+                "1",
+                "--max-memory",
+                "96",
+                "--quiet",
+                "--password",
+                "WorDF-fixture-2.0",
+            ])
+            .arg("--font-path")
+            .arg(&font)
+            .arg("--report-json");
+        command
+    };
+    let mut child = command()
+        .arg(&interrupted_report)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&stderr_path).unwrap())
+        .spawn()
+        .unwrap();
+    let pid = libc::pid_t::try_from(child.id()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut sent = false;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if !sent && first_sidecar.is_file() {
+            // SAFETY: The positive PID belongs to the batch child spawned by this test.
+            let result = unsafe { libc::kill(pid, libc::SIGINT) };
+            if result != 0 {
+                let error = std::io::Error::last_os_error();
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("Failed to send SIGINT to the batch child: {error}");
+            }
+            sent = true;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "Batch did not finish the SIGINT test: {}",
+                fs::read_to_string(&stderr_path).unwrap()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let stderr = fs::read_to_string(&stderr_path).unwrap();
+    assert!(sent, "Batch exited before SIGINT could be sent: {stderr}");
+    assert_eq!(status.code(), Some(7), "{stderr}");
+
+    let before = fs::read(&first_pdf).unwrap();
+    let partial = fs::read_to_string(interrupted_report).unwrap();
+    let cancelled = partial.matches("\"status\": \"cancelled\"").count();
+    let completed = partial.matches("\"status\": \"succeeded\"").count();
+    assert!(cancelled > 0 && completed > 0);
+    assert_eq!(cancelled + completed, document_count);
+    assert!(partial.contains(&format!("\"cancelled\": {cancelled}")));
+
+    let resumed = command()
+        .arg(&resumed_report)
+        .arg("--resume")
+        .output()
+        .unwrap();
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let report = fs::read_to_string(resumed_report).unwrap();
+    assert_eq!(report.matches("\"status\": \"skipped\"").count(), completed);
+    assert_eq!(
+        report.matches("\"status\": \"succeeded\"").count(),
+        cancelled
+    );
+    assert_eq!(fs::read(first_pdf).unwrap(), before);
+    assert!(!fs::read_dir(&output).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".wordf_tmp_")
+    }));
+    let _ = fs::remove_dir_all(&directory);
+}
+
 #[test]
 fn test_case_1_input_output_alias_rejected() {
     let bin = get_bin_path();
