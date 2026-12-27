@@ -227,3 +227,5 @@ WorDF provides zero-external-dependency automated packaging scripts for cross-pl
 
 Distribution artifacts, bundled documentation, and cryptographic `SHA256SUMS.txt` are placed in the `dist/` directory.
 
+Run the [Release packages](https://github.com/vusiif/WorDF/actions/workflows/release-packages.yml) workflow on GitHub to build and verify both flavors on hosted Windows, Linux, and macOS runners. The workflow publishes downloadable Actions artifacts for each platform.
+

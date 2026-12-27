@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Target release: `2.0.0`. See [Migrating from 1.1](README.md#migrating-from-11) for Rust API changes.
+## [2.0.0] - 2026-12-27
+
+See [Migrating from 1.1](README.md#migrating-from-11) for Rust API changes.
 
 ### Added
 - `--max-memory <MiB>` optionally limits batch concurrency using estimated memory costs. Documents that exceed the budget or cannot be estimated run alone.

@@ -1,0 +1,91 @@
+name: Release packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Package Windows binaries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath dist) { throw 'Expected a fresh dist directory' }
+          ./scripts/release.ps1 -Flavor all
+
+      - name: Package Linux or macOS binaries
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          test ! -e dist
+          bash scripts/release.sh all
+
+      - name: Verify packages and convert a Word 97 document
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $metadataJson = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the Cargo package version' }
+          $version = ($metadataJson | ConvertFrom-Json).packages[0].version
+          $checksums = Get-Content -LiteralPath dist/SHA256SUMS.txt
+          if ($checksums.Count -ne 2) { throw 'Expected checksums for both package flavors' }
+          $extension = if ($IsWindows) { 'zip' } else { 'tar.gz' }
+          $binaryName = if ($IsWindows) { 'wordf.exe' } else { 'wordf' }
+          $sourceDoc = (Resolve-Path -LiteralPath tests/fixtures/word97.doc).Path
+
+          foreach ($flavor in 'full', 'lite') {
+            $archives = @(Get-ChildItem -LiteralPath dist -File -Filter "wordf-$flavor-v$version-*.$extension")
+            if ($archives.Count -ne 1) { throw "Expected one $flavor package" }
+            $archive = $archives[0]
+            $hash = (Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ("$hash  $($archive.Name)" -notin $checksums) { throw "Checksum mismatch for $($archive.Name)" }
+
+            $target = Join-Path $env:RUNNER_TEMP "wordf-$flavor-smoke"
+            New-Item -ItemType Directory -Path $target | Out-Null
+            if ($IsWindows) {
+              Expand-Archive -LiteralPath $archive.FullName -DestinationPath $target
+            } else {
+              tar -xzf $archive.FullName -C $target
+              if ($LASTEXITCODE -ne 0) { throw "Could not extract $($archive.Name)" }
+            }
+            foreach ($path in @('LICENSE', 'README.md', 'THIRD_PARTY_LICENSES/docxide-pdf-APACHE-2.0.txt')) {
+              if (!(Test-Path -LiteralPath (Join-Path $target $path) -PathType Leaf)) { throw "Missing $path" }
+            }
+            $fontLicense = Join-Path $target 'THIRD_PARTY_LICENSES/LXGW-WenKai-Lite-OFL-1.1.txt'
+            if ((Test-Path -LiteralPath $fontLicense -PathType Leaf) -ne ($flavor -eq 'full')) {
+              throw "Unexpected embedded font license in $($archive.Name)"
+            }
+
+            $binary = Join-Path $target $binaryName
+            $reportedVersion = & $binary --version
+            if ($LASTEXITCODE -ne 0 -or $reportedVersion -ne "wordf $version") { throw "Unexpected version in $($archive.Name)" }
+            $pdf = Join-Path $target 'word97.pdf'
+            & $binary $sourceDoc -o $pdf --quiet
+            if ($LASTEXITCODE -ne 0) { throw "DOC conversion failed with $($archive.Name)" }
+            $signature = [Text.Encoding]::ASCII.GetString([byte[]](Get-Content -LiteralPath $pdf -AsByteStream -TotalCount 5))
+            if ($signature -ne '%PDF-') { throw "Invalid PDF from $($archive.Name)" }
+            Write-Host "Verified $($archive.Name) ($hash)"
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wordf-release-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
