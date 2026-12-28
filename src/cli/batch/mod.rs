@@ -2,6 +2,7 @@
 //! Processes DOC/DOCX files in parallel using std::thread::scope with zero external dependencies.
 //! License: GPL-3.0-or-later
 
+mod image_memory;
 pub mod paths;
 mod report;
 mod schedule;
@@ -182,7 +183,15 @@ pub fn run_batch_conversion(
                     let in_path = &item_plan.input_path;
                     let out_pdf = item_plan.output_pdf_path.clone();
 
-                    match execute_batch_item(in_path, out_pdf, config) {
+                    let started = config.verbose.then(|| workers_start.elapsed());
+                    let outcome = execute_batch_item(in_path, out_pdf, config);
+                    if let Some(started) = started {
+                        let start_ms = started.as_secs_f64() * 1000.0;
+                        let end_ms = workers_start.elapsed().as_secs_f64() * 1000.0;
+                        eprintln!("[verbose] Batch task interval index={} start_ms={start_ms:.3} end_ms={end_ms:.3}", idx + 1);
+                    }
+
+                    match outcome {
                         BatchTaskResult::Succeeded {
                             item,
                             total_ms,

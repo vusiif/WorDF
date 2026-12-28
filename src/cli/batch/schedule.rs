@@ -9,11 +9,12 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use wordf::format::{
-    MAX_DOCX_ENTRIES, MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES, MAX_IMAGE_PIXELS, MAX_INPUT_BYTES,
-    ZIP_MAGIC,
+    MAX_DOCX_ENTRIES, MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
+    MAX_INPUT_BYTES, ZIP_MAGIC,
 };
 use zip::ZipArchive;
 
+use super::image_memory::{DrawingExtents, Png};
 use super::paths::BatchItemPlan;
 
 const MIB: u64 = 1024 * 1024;
@@ -49,32 +50,57 @@ fn estimate_docx_memory(path: &Path) -> Option<u64> {
         return None;
     }
     let mut expanded_bytes = 0u64;
-    let mut pixel_bytes = 0u64;
+    let mut other_image_bytes = 0u64;
+    let mut pngs = Vec::new();
+    let mut drawings = DrawingExtents::new();
     let mut prefix = Vec::new();
     for index in 0..archive.len() {
         let entry = archive.by_index(index).ok()?;
-        expanded_bytes = expanded_bytes.checked_add(entry.size())?;
+        let entry_size = entry.size();
+        expanded_bytes = expanded_bytes.checked_add(entry_size)?;
         if expanded_bytes > MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES {
             return None;
         }
 
         // Probe every part. Image relationships need not target word/media.
+        let is_xml = entry
+            .name()
+            .ok()?
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xml"));
         prefix.clear();
         entry
             .take(IMAGE_HEADER_BYTES)
             .read_to_end(&mut prefix)
             .ok()?;
-        if imagesize::image_type(&prefix).is_ok() {
+        if let Ok(image_type) = imagesize::image_type(&prefix) {
             let dimensions = imagesize::blob_size(&prefix).ok()?;
             let pixels = dimensions.width.checked_mul(dimensions.height)?;
-            if pixels > MAX_IMAGE_PIXELS {
+            if pixels > MAX_IMAGE_PIXELS
+                || dimensions.width > MAX_IMAGE_DIMENSION
+                || dimensions.height > MAX_IMAGE_DIMENSION
+            {
                 return None;
             }
-            // Allow for a decoded bitmap and a second working buffer.
-            pixel_bytes += pixels as u64 * 8;
+            if matches!(image_type, imagesize::ImageType::Png) {
+                pngs.push(Png {
+                    width: dimensions.width as u64,
+                    height: dimensions.height as u64,
+                    depth: *prefix.get(24)?,
+                });
+            } else {
+                other_image_bytes += pixels as u64 * 8;
+            }
+        } else if is_xml {
+            drawings.observe_xml(&prefix, prefix.len() as u64 == entry_size);
         }
     }
-    Some(WORKER_OVERHEAD + 2 * file_bytes + 2 * expanded_bytes + pixel_bytes)
+    Some(
+        WORKER_OVERHEAD
+            + 2 * file_bytes
+            + 2 * expanded_bytes
+            + drawings.png_bytes(&pngs, other_image_bytes),
+    )
 }
 
 #[derive(Default)]

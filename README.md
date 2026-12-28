@@ -111,11 +111,11 @@ wordf --version
 - `--report-json <path>`: Optional path to write a machine-readable JSON execution report (`-` rejected).
 - `--font-path <path>`: Optional local font file or directory for offline font injection (repeatable or comma-separated).
 - `-j, --jobs <N>`: Worker thread count for batch directory conversion (default: logical CPU count, capped at `16`, zero external dependencies).
-- `--max-memory <MiB>`: Optional batch scheduling budget in MiB. WorDF estimates the memory needed by each DOCX from its package size, uncompressed parts, and image dimensions, and schedules work within that estimate and the `--jobs` limit. A document that exceeds the budget or cannot be estimated, such as a legacy DOC or encrypted DOCX, runs alone. Actual process memory can exceed the estimate.
+- `--max-memory <MiB>`: Optional batch scheduling budget in MiB. WorDF estimates DOCX memory from package size, uncompressed parts, and image dimensions. The estimate includes PNG decoding and resize buffers when it can read display sizes. A document that exceeds the budget or cannot be estimated, such as a legacy DOC or encrypted DOCX, runs alone. Actual process memory can exceed the estimate.
 - `-q, --quiet`: Suppress all diagnostic warnings on stderr.
 - `-v, --verbose`: Print detailed phase timings, font policy, and progress diagnostics to stderr.
 
-For batch conversions, verbose timings show wall time for planning and budget estimation, budget wait time per worker, and input preparation, core preflight, conversion backend, and output time for each successful document. Worker and document timings can overlap. Use `worker_wall_ms` for the wall time spent executing the batch plan.
+For batch conversions, verbose timings show wall time for planning and budget estimation, budget wait time per worker, task start and end times, and input preparation, core preflight, conversion backend, and output time for each successful document. Worker and document timings can overlap. Use `worker_wall_ms` for the wall time spent executing the batch plan.
 - `-h, --help`: Display help and exit (written to `stdout`).
 - `-V, --version`: Display version information and exit (written to `stdout`).
 

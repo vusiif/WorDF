@@ -92,6 +92,7 @@ fn test_batch_memory_budget_cli() {
     let timings = String::from_utf8_lossy(&result.stderr);
     assert_eq!(timings.matches("Batch document timings").count(), 2);
     assert_eq!(timings.matches("Batch budget wait worker=").count(), 2);
+    assert_eq!(timings.matches("Batch task interval index=").count(), 2);
     assert!(timings.contains("core_preflight_ms=") && timings.contains("backend_ms="));
     assert!(
         timings.contains("Batch phase timing plan_ms=") && timings.contains("budget_probe_ms=")
