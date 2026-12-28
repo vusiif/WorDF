@@ -80,13 +80,21 @@ fn test_batch_memory_budget_cli() {
         .arg(&input)
         .arg("-o")
         .arg(&output)
-        .args(["--jobs", "4", "--max-memory", "1"])
+        .args(["--jobs", "4", "--max-memory", "1", "--verbose"])
         .output()
         .unwrap();
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(result.stdout.is_empty());
+    let timings = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(timings.matches("Batch document timings").count(), 2);
+    assert_eq!(timings.matches("Batch budget wait worker=").count(), 2);
+    assert!(timings.contains("core_preflight_ms=") && timings.contains("backend_ms="));
+    assert!(
+        timings.contains("Batch phase timing plan_ms=") && timings.contains("budget_probe_ms=")
     );
     for name in ["first.pdf", "second.pdf"] {
         assert!(fs::read(output.join(name)).unwrap().starts_with(b"%PDF-"));

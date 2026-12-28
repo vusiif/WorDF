@@ -231,6 +231,14 @@ pub fn convert(
     input: &[u8],
     options: &ConversionOptions,
 ) -> Result<ConversionOutput, ConversionError> {
+    convert_with_preflight_hook(input, options, || {})
+}
+
+fn convert_with_preflight_hook(
+    input: &[u8],
+    options: &ConversionOptions,
+    preflight_done: impl FnOnce(),
+) -> Result<ConversionOutput, ConversionError> {
     if input.len() > format::MAX_INPUT_BYTES {
         return Err(ConversionError {
             kind: ConversionErrorKind::ResourceLimit,
@@ -254,6 +262,7 @@ pub fn convert(
 
     let (fmt, mut pre_warnings) =
         format::verify_and_detect_format(effective_input, options.format)?;
+    preflight_done();
 
     let mut output = match fmt {
         InputFormat::Doc => backend::convert_doc_route_b(effective_input, options)?,

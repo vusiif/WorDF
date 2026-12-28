@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use super::BatchConfig;
 use wordf::report::BatchItemReport;
@@ -45,6 +46,7 @@ pub fn execute_batch_item(
     out_pdf: PathBuf,
     config: &BatchConfig,
 ) -> BatchTaskResult {
+    let started = config.verbose.then(Instant::now);
     if let Some(parent) = out_pdf.parent() {
         if !parent.exists() {
             let _ = fs::create_dir_all(parent);
@@ -165,8 +167,19 @@ pub fn execute_batch_item(
         overwrite: allow_pdf_overwrite,
     };
 
-    match TaskExecutor::execute_effective_bytes_to_file(effective_bytes, &task_cfg) {
-        Ok(res) => {
+    let input_ms = started.map(|time| time.elapsed().as_secs_f64() * 1000.0);
+    let outcome = if config.verbose {
+        TaskExecutor::execute_effective_bytes_to_file_with_preflight_timing(
+            effective_bytes,
+            &task_cfg,
+        )
+    } else {
+        TaskExecutor::execute_effective_bytes_to_file(effective_bytes, &task_cfg)
+            .map(|result| (result, 0.0))
+    };
+
+    match outcome {
+        Ok((res, core_preflight_ms)) => {
             let fp = crate::cli::resume::compute_conversion_fingerprint(
                 effective_bytes,
                 input_ext.as_deref(),
@@ -174,6 +187,12 @@ pub fn execute_batch_item(
                 config.strict,
             );
             let _ = crate::cli::resume::write_resume_fingerprint(&out_pdf, &fp, &res.output.pdf);
+            if let Some((started, input_ms)) = started.zip(input_ms) {
+                let backend_ms = res.conversion_ms - core_preflight_ms;
+                let output_ms =
+                    started.elapsed().as_secs_f64() * 1000.0 - input_ms - res.conversion_ms;
+                eprintln!("[verbose] Batch document timings {in_path:?} input_ms={input_ms:.3} core_preflight_ms={core_preflight_ms:.3} backend_ms={backend_ms:.3} output_ms={output_ms:.3}");
+            }
             BatchTaskResult::Succeeded {
                 item: BatchItemReport {
                     input_path: in_path.to_string_lossy().to_string(),

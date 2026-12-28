@@ -6,6 +6,7 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use wordf::format::{
     MAX_DOCX_ENTRIES, MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES, MAX_IMAGE_PIXELS, MAX_INPUT_BYTES,
@@ -119,7 +120,7 @@ impl<'a> Schedule<'a> {
         }
     }
 
-    pub(super) fn next(&self) -> Option<Slot<'_, 'a>> {
+    pub(super) fn next(&self, mut budget_wait: Option<&mut Duration>) -> Option<Slot<'_, 'a>> {
         let mut state = self.state.lock().unwrap();
         while state.next < self.total && !self.interrupted.load(Ordering::Relaxed) {
             let index = state.next;
@@ -133,7 +134,11 @@ impl<'a> Schedule<'a> {
                     cost,
                 });
             }
+            let started = budget_wait.as_ref().map(|_| Instant::now());
             state = self.released.wait(state).unwrap();
+            if let Some((elapsed, started)) = budget_wait.as_deref_mut().zip(started) {
+                *elapsed += started.elapsed();
+            }
         }
         None
     }
@@ -173,8 +178,8 @@ mod tests {
         };
 
         thread::scope(|scope| {
-            let first = schedule.next().unwrap();
-            let second = schedule.next().unwrap();
+            let first = schedule.next(None).unwrap();
+            let second = schedule.next(None).unwrap();
             assert_eq!((first.index, second.index), (0, 1));
 
             let (started, pending) = mpsc::channel();
@@ -182,7 +187,7 @@ mod tests {
             let schedule = &schedule;
             scope.spawn(move || {
                 started.send(()).unwrap();
-                let exclusive = schedule.next().unwrap();
+                let exclusive = schedule.next(None).unwrap();
                 claimed.send(exclusive.index).unwrap();
             });
 
@@ -194,8 +199,8 @@ mod tests {
             assert_eq!(result.recv().unwrap(), 2);
         });
 
-        assert_eq!(schedule.next().unwrap().index, 3);
-        assert!(schedule.next().is_none());
+        assert_eq!(schedule.next(None).unwrap().index, 3);
+        assert!(schedule.next(None).is_none());
     }
 
     #[test]
@@ -211,12 +216,12 @@ mod tests {
         };
 
         thread::scope(|scope| {
-            let active = schedule.next().unwrap();
+            let active = schedule.next(None).unwrap();
             let (started, pending) = mpsc::channel();
             let schedule = &schedule;
             let waiting = scope.spawn(move || {
                 started.send(()).unwrap();
-                schedule.next().is_none()
+                schedule.next(None).is_none()
             });
 
             pending.recv().unwrap();

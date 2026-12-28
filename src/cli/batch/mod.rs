@@ -19,7 +19,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use wordf::report::BatchItemReport;
 use wordf::transaction::validate_output_target;
@@ -156,7 +156,11 @@ pub fn run_batch_conversion(
             budget / (1024 * 1024)
         );
     }
+    let estimation_start = Instant::now();
+    let plan_ms = estimation_start.duration_since(t_start).as_secs_f64() * 1000.0;
     let schedule = Schedule::new(&plan.items, config.memory_budget, interrupted);
+    let workers_start = Instant::now();
+    let budget_probe_ms = workers_start.duration_since(estimation_start).as_secs_f64() * 1000.0;
     let succeeded_count = AtomicUsize::new(0);
     let failed_count = AtomicUsize::new(0);
     let skipped_count = AtomicUsize::new(0);
@@ -164,9 +168,15 @@ pub fn run_batch_conversion(
     let plan_items = &plan.items;
 
     std::thread::scope(|s| {
-        for _ in 0..worker_count {
-            s.spawn(|| {
-                while let Some(slot) = schedule.next() {
+        let schedule = &schedule;
+        let succeeded_count = &succeeded_count;
+        let failed_count = &failed_count;
+        let skipped_count = &skipped_count;
+        let items = &items;
+        for worker in 0..worker_count {
+            s.spawn(move || {
+                let mut budget_wait = Duration::ZERO;
+                while let Some(slot) = schedule.next(config.verbose.then_some(&mut budget_wait)) {
                     let idx = slot.index;
                     let item_plan = &plan_items[idx];
                     let in_path = &item_plan.input_path;
@@ -217,9 +227,21 @@ pub fn run_batch_conversion(
                         }
                     }
                 }
+                if config.verbose {
+                    let elapsed_ms = budget_wait.as_secs_f64() * 1000.0;
+                    eprintln!(
+                        "[verbose] Batch budget wait worker={} wait_ms={elapsed_ms:.3}",
+                        worker + 1
+                    );
+                }
             });
         }
     });
+
+    if config.verbose {
+        let worker_wall_ms = workers_start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[verbose] Batch phase timing plan_ms={plan_ms:.3} budget_probe_ms={budget_probe_ms:.3} worker_wall_ms={worker_wall_ms:.3}");
+    }
 
     let succeeded = succeeded_count.load(Ordering::Relaxed);
     let failed = failed_count.load(Ordering::Relaxed);
