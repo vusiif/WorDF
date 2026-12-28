@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Lite builds skip the Zstandard dependency used to compress the embedded CJK font.
 - Batch memory estimates account for PNG resize buffers and 16-bit decoding. Small inline PNGs can share an estimate for resize scratch within a document.
 - Batch conversions reuse parsed fallback fonts across workers. The renderer shares font bytes with the fallback chain and skips copying fonts it has already registered.
+- Lanczos3 downscaling of integer raster images reuses one intermediate row while preserving the original sampling and rounding.
 
 ## [2.0.0] - 2026-12-27
 

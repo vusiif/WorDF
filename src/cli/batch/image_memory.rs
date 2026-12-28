@@ -110,7 +110,7 @@ impl DrawingExtents {
             }
 
             let output_bytes = self.width * self.height * 8;
-            // Lanczos resizing uses a float RGBA intermediate at source width and target height.
+            // Retain the calibrated full-intermediate allowance for PNG scheduling.
             let resize_bytes = 16 * png.width * self.height;
             let decode_bytes = pixels * if deep { 8 } else { 4 };
             if share_scratch {

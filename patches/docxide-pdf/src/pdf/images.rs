@@ -1,3 +1,5 @@
+// Modified by WorDF: reuse Lanczos3 scratch storage when embedding downscaled raster images.
+
 use std::collections::HashMap;
 
 use crate::fonts::FontEntry;
@@ -8,6 +10,8 @@ use crate::model::{
     Block, Document, EmbeddedImage, HeaderFooter, ImageFormat, ImageShadow, Paragraph,
     SectionProperties, Table, Textbox,
 };
+
+use super::image_resize::resize_lanczos3;
 
 /// Per-image effect XObject names (shadow, glow, inner shadow, reflection).
 /// Soft edge has no XObject — it modifies the image's own SMask.
@@ -364,9 +368,7 @@ fn embed_image_xobject(
                 );
                 if let Ok(decoded) = reader.decode() {
                     let resized = match target {
-                        Some((tw, th)) => {
-                            decoded.resize_exact(tw, th, image::imageops::FilterType::Lanczos3)
-                        }
+                        Some((tw, th)) => resize_lanczos3(&decoded, tw, th),
                         None => decoded,
                     };
                     let mut rgb = resized.into_rgb8();
@@ -449,7 +451,7 @@ fn embed_image_xobject(
                     tw,
                     th
                 );
-                decoded.resize_exact(tw, th, image::imageops::FilterType::Lanczos3)
+                resize_lanczos3(&decoded, tw, th)
             } else {
                 decoded
             };
