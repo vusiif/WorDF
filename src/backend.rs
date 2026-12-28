@@ -1,20 +1,35 @@
 //! WorDF backend dispatch (DOC via rwml DOCX bridge, DOCX via docxide-pdf).
 //! License: GPL-3.0-or-later
 
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 
 use crate::docx_adapt::{
     adapt_docx_with_resolver_and_metadata_stats, describe_chars, missing_glyphs_error,
 };
 use crate::{
     ConversionError, ConversionErrorKind, ConversionOptions, ConversionOutput, Diagnostic,
+    DocumentMetadata,
 };
 
 static EMBEDDED_FONT_REGISTERED: Once = Once::new();
 
+#[derive(Default)]
+pub(crate) struct PreparedFonts {
+    resolver: OnceLock<crate::font::FontResolver>,
+    custom_registered: Once,
+}
+
 pub fn convert_doc_route_b(
     bytes: &[u8],
     options: &ConversionOptions,
+) -> Result<ConversionOutput, ConversionError> {
+    convert_doc_with_fonts(bytes, options, &PreparedFonts::default())
+}
+
+pub(crate) fn convert_doc_with_fonts(
+    bytes: &[u8],
+    options: &ConversionOptions,
+    fonts: &PreparedFonts,
 ) -> Result<ConversionOutput, ConversionError> {
     let doc_meta = crate::metadata::doc::extract_doc_metadata(bytes);
     let merged_meta = match &options.metadata {
@@ -32,14 +47,8 @@ pub fn convert_doc_route_b(
         message: format!("rwml DOCX bridge export error: {:?}", e),
     })?;
 
-    let mut opts_with_meta = options.clone();
-    opts_with_meta.metadata = if merged_meta.is_empty() {
-        None
-    } else {
-        Some(merged_meta)
-    };
-
-    let mut output = convert_docx_route_c(&docx_bytes, &opts_with_meta)?;
+    let metadata = (!merged_meta.is_empty()).then_some(&merged_meta);
+    let mut output = convert_docx_with_fonts(&docx_bytes, options, metadata, fonts)?;
 
     output.warnings.insert(
         0,
@@ -61,7 +70,16 @@ fn register_custom_fallback_fonts(options: &ConversionOptions) {
             }
         }
         if !names.is_empty() {
-            docxide_pdf::register_fallback_font_bytes(names, custom_bytes.clone());
+            let shared_bytes = options
+                .fallback_chain
+                .as_ref()
+                .and_then(|chain| chain.items.first())
+                .filter(|item| item.font_bytes.as_slice() == custom_bytes.as_slice());
+            if let Some(item) = shared_bytes {
+                docxide_pdf::register_shared_fallback_font(names, &item.font_bytes);
+            } else {
+                docxide_pdf::register_fallback_font_slice(names, custom_bytes);
+            }
         }
     }
 
@@ -75,7 +93,7 @@ fn register_custom_fallback_fonts(options: &ConversionOptions) {
                 names.push(item.family_name.clone());
             }
             if !names.is_empty() {
-                docxide_pdf::register_fallback_font_bytes(names, (*item.font_bytes).clone());
+                docxide_pdf::register_shared_fallback_font(names, &item.font_bytes);
             }
         }
     }
@@ -85,9 +103,22 @@ pub fn convert_docx_route_c(
     bytes: &[u8],
     options: &ConversionOptions,
 ) -> Result<ConversionOutput, ConversionError> {
-    let resolver = options.font_resolver();
-    let adapt =
-        adapt_docx_with_resolver_and_metadata_stats(bytes, &resolver, options.metadata.as_ref())?;
+    convert_docx_with_fonts(
+        bytes,
+        options,
+        options.metadata.as_ref(),
+        &PreparedFonts::default(),
+    )
+}
+
+pub(crate) fn convert_docx_with_fonts(
+    bytes: &[u8],
+    options: &ConversionOptions,
+    metadata: Option<&DocumentMetadata>,
+    fonts: &PreparedFonts,
+) -> Result<ConversionOutput, ConversionError> {
+    let resolver = fonts.resolver.get_or_init(|| options.font_resolver());
+    let adapt = adapt_docx_with_resolver_and_metadata_stats(bytes, resolver, metadata)?;
     let fallback_name = resolver.effective_fallback_name();
 
     if adapt.remapped_cjk_count > 0 && !resolver.has_fallback() && fallback_name.is_none() {
@@ -101,7 +132,9 @@ pub fn convert_docx_route_c(
     }
 
     // Register caller-provided custom fallback font bytes and fallback chain items
-    register_custom_fallback_fonts(options);
+    fonts
+        .custom_registered
+        .call_once(|| register_custom_fallback_fonts(options));
 
     // Lazily decompress & register the built-in embedded CJK font at most once per process,
     // and only when the document actually contains CJK characters and the resolver uses it.
@@ -131,7 +164,7 @@ pub fn convert_docx_route_c(
                 message: format!("docxide-pdf input error: {}", e),
             },
             docxide_pdf::Error::MissingGlyphs(ref chars) => {
-                let mut err = missing_glyphs_error(&resolver, chars);
+                let mut err = missing_glyphs_error(resolver, chars);
                 err.message
                     .push_str("; no other available font has them either");
                 err

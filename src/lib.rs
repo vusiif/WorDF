@@ -231,49 +231,79 @@ pub fn convert(
     input: &[u8],
     options: &ConversionOptions,
 ) -> Result<ConversionOutput, ConversionError> {
-    convert_with_preflight_hook(input, options, || {})
+    PreparedConversion::new(options).convert(input)
 }
 
-fn convert_with_preflight_hook(
-    input: &[u8],
-    options: &ConversionOptions,
-    preflight_done: impl FnOnce(),
-) -> Result<ConversionOutput, ConversionError> {
-    if input.len() > format::MAX_INPUT_BYTES {
-        return Err(ConversionError {
-            kind: ConversionErrorKind::ResourceLimit,
-            message: format!(
-                "Input size ({} bytes) exceeds maximum allowed limit of {} bytes (128 MiB)",
-                input.len(),
-                format::MAX_INPUT_BYTES
-            ),
-        });
+/// Reuses font preparation across documents converted with the same options.
+/// The resolver and font registrations are initialized on demand and can be shared by workers.
+pub struct PreparedConversion<'a> {
+    options: &'a ConversionOptions,
+    fonts: backend::PreparedFonts,
+}
+
+impl<'a> PreparedConversion<'a> {
+    /// Creates a conversion context for this set of options.
+    pub fn new(options: &'a ConversionOptions) -> Self {
+        Self {
+            options,
+            fonts: backend::PreparedFonts::default(),
+        }
     }
 
-    if let Some(ref pages) = options.pages {
-        pages::validate_page_indices(pages)?;
+    /// Converts one document using this context's shared font preparation.
+    pub fn convert(&self, input: &[u8]) -> Result<ConversionOutput, ConversionError> {
+        self.convert_with_preflight_hook(input, || {})
     }
 
-    let decrypted_holder = crypto::decrypt_office_document(input, options.password.as_deref())?;
-    let effective_input: &[u8] = match decrypted_holder.as_deref() {
-        Some(d) => d,
-        None => input,
-    };
+    fn convert_with_preflight_hook(
+        &self,
+        input: &[u8],
+        preflight_done: impl FnOnce(),
+    ) -> Result<ConversionOutput, ConversionError> {
+        let options = self.options;
+        if input.len() > format::MAX_INPUT_BYTES {
+            return Err(ConversionError {
+                kind: ConversionErrorKind::ResourceLimit,
+                message: format!(
+                    "Input size ({} bytes) exceeds maximum allowed limit of {} bytes (128 MiB)",
+                    input.len(),
+                    format::MAX_INPUT_BYTES
+                ),
+            });
+        }
 
-    let (fmt, mut pre_warnings) =
-        format::verify_and_detect_format(effective_input, options.format)?;
-    preflight_done();
+        if let Some(ref pages) = options.pages {
+            pages::validate_page_indices(pages)?;
+        }
 
-    let mut output = match fmt {
-        InputFormat::Doc => backend::convert_doc_route_b(effective_input, options)?,
-        InputFormat::Docx => backend::convert_docx_route_c(effective_input, options)?,
-        InputFormat::Auto => unreachable!(),
-    };
+        let decrypted_holder = crypto::decrypt_office_document(input, options.password.as_deref())?;
+        let effective_input: &[u8] = match decrypted_holder.as_deref() {
+            Some(d) => d,
+            None => input,
+        };
 
-    if !pre_warnings.is_empty() {
-        pre_warnings.extend(output.warnings);
-        output.warnings = pre_warnings;
+        let (fmt, mut pre_warnings) =
+            format::verify_and_detect_format(effective_input, options.format)?;
+        preflight_done();
+
+        let mut output = match fmt {
+            InputFormat::Doc => {
+                backend::convert_doc_with_fonts(effective_input, options, &self.fonts)?
+            }
+            InputFormat::Docx => backend::convert_docx_with_fonts(
+                effective_input,
+                options,
+                options.metadata.as_ref(),
+                &self.fonts,
+            )?,
+            InputFormat::Auto => unreachable!(),
+        };
+
+        if !pre_warnings.is_empty() {
+            pre_warnings.extend(output.warnings);
+            output.warnings = pre_warnings;
+        }
+
+        Ok(output)
     }
-
-    Ok(output)
 }

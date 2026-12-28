@@ -37,7 +37,7 @@ fn main() {
     }
 
     // Font discovery & multi-tiered fallback chain
-    let discovered_fonts = match inspect_font_chain(&args.font_paths) {
+    let mut discovered_fonts = match inspect_font_chain(&args.font_paths) {
         Ok(df) => df,
         Err(code) => process::exit(code),
     };
@@ -59,7 +59,7 @@ fn main() {
             };
             (
                 Some(fb.clone()),
-                discovered_fonts.primary_cjk_font_bytes.clone(),
+                discovered_fonts.primary_cjk_font_bytes.take(),
                 policy,
             )
         } else if wordf::font::has_embedded_cjk_font() {
@@ -79,7 +79,7 @@ fn main() {
         }
     }
 
-    let fallback_chain = discovered_fonts.fallback_chain.clone();
+    let fallback_chain = std::mem::take(&mut discovered_fonts.fallback_chain);
 
     let options = ConversionOptions {
         format: args.format,

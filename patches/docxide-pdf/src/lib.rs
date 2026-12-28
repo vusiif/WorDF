@@ -9,7 +9,10 @@ mod model;
 mod pdf;
 
 pub use error::Error;
-pub use fonts::{register_default_embedded_font, register_fallback_font_bytes};
+pub use fonts::{
+    register_default_embedded_font, register_fallback_font_bytes, register_fallback_font_slice,
+    register_shared_fallback_font,
+};
 
 use std::path::Path;
 use std::time::Instant;

@@ -7,9 +7,8 @@ use std::time::Instant;
 
 use super::BatchConfig;
 use wordf::report::BatchItemReport;
-use wordf::transaction::{
-    is_same_file, validate_output_target, TaskError, TaskExecutor, TaskFileConfig,
-};
+use wordf::transaction::{is_same_file, validate_output_target, TaskError, TaskExecutor};
+use wordf::PreparedConversion;
 
 /// Build a failed batch item and surface the reason on stderr.
 fn failed_item(in_path: &Path, out_pdf: &Path, msg: String) -> BatchTaskResult {
@@ -45,6 +44,7 @@ pub fn execute_batch_item(
     in_path: &Path,
     out_pdf: PathBuf,
     config: &BatchConfig,
+    conversion: &PreparedConversion<'_>,
 ) -> BatchTaskResult {
     let started = config.verbose.then(Instant::now);
     if let Some(parent) = out_pdf.parent() {
@@ -159,24 +159,16 @@ pub fn execute_batch_item(
     }
 
     let allow_pdf_overwrite = config.overwrite || (config.resume && managed_pdf);
-    let task_cfg = TaskFileConfig {
-        input_path: in_path,
-        output_pdf_path: &out_pdf,
-        options: &config.options,
-        strict: config.strict,
-        overwrite: allow_pdf_overwrite,
-    };
-
     let input_ms = started.map(|time| time.elapsed().as_secs_f64() * 1000.0);
-    let outcome = if config.verbose {
-        TaskExecutor::execute_effective_bytes_to_file_with_preflight_timing(
-            effective_bytes,
-            &task_cfg,
-        )
-    } else {
-        TaskExecutor::execute_effective_bytes_to_file(effective_bytes, &task_cfg)
-            .map(|result| (result, 0.0))
-    };
+    let outcome = TaskExecutor::execute_prepared_effective_bytes_to_file(
+        effective_bytes,
+        in_path,
+        &out_pdf,
+        conversion,
+        config.strict,
+        allow_pdf_overwrite,
+        config.verbose,
+    );
 
     match outcome {
         Ok((res, core_preflight_ms)) => {

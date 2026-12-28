@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use wordf::report::BatchItemReport;
 use wordf::transaction::validate_output_target;
-use wordf::ConversionOptions;
+use wordf::{ConversionOptions, PreparedConversion};
 
 pub struct BatchConfig {
     pub input_dir: PathBuf,
@@ -167,6 +167,7 @@ pub fn run_batch_conversion(
     let skipped_count = AtomicUsize::new(0);
     let items: Mutex<Vec<BatchItemReport>> = Mutex::new(Vec::with_capacity(total));
     let plan_items = &plan.items;
+    let conversion = PreparedConversion::new(&config.options);
 
     std::thread::scope(|s| {
         let schedule = &schedule;
@@ -174,6 +175,7 @@ pub fn run_batch_conversion(
         let failed_count = &failed_count;
         let skipped_count = &skipped_count;
         let items = &items;
+        let conversion = &conversion;
         for worker in 0..worker_count {
             s.spawn(move || {
                 let mut budget_wait = Duration::ZERO;
@@ -184,7 +186,7 @@ pub fn run_batch_conversion(
                     let out_pdf = item_plan.output_pdf_path.clone();
 
                     let started = config.verbose.then(|| workers_start.elapsed());
-                    let outcome = execute_batch_item(in_path, out_pdf, config);
+                    let outcome = execute_batch_item(in_path, out_pdf, config, conversion);
                     if let Some(started) = started {
                         let start_ms = started.as_secs_f64() * 1000.0;
                         let end_ms = workers_start.elapsed().as_secs_f64() * 1000.0;

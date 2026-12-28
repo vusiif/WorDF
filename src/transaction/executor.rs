@@ -8,9 +8,7 @@ use std::time::Instant;
 
 use crate::format::MAX_INPUT_BYTES;
 use crate::transaction::{atomic_commit_rename, create_exclusive_temp_file};
-use crate::{
-    convert_with_preflight_hook, ConversionError, ConversionOptions, ConversionOutput, Diagnostic,
-};
+use crate::{ConversionError, ConversionOptions, ConversionOutput, Diagnostic, PreparedConversion};
 
 /// Execution parameters for a single file-to-file conversion task.
 #[derive(Clone, Debug)]
@@ -136,7 +134,12 @@ impl TaskExecutor {
         effective_bytes: &[u8],
         config: &TaskFileConfig<'_>,
     ) -> Result<TaskResult, TaskError> {
-        Self::execute_effective_bytes(effective_bytes, config, None)
+        Self::execute_effective_bytes(
+            effective_bytes,
+            config,
+            &PreparedConversion::new(config.options),
+            None,
+        )
     }
 
     /// Executes a task and returns the milliseconds spent in core input checks before rendering.
@@ -145,26 +148,59 @@ impl TaskExecutor {
         config: &TaskFileConfig<'_>,
     ) -> Result<(TaskResult, f64), TaskError> {
         let mut preflight_ms = 0.0;
-        let result =
-            Self::execute_effective_bytes(effective_bytes, config, Some(&mut preflight_ms))?;
+        let result = Self::execute_effective_bytes(
+            effective_bytes,
+            config,
+            &PreparedConversion::new(config.options),
+            Some(&mut preflight_ms),
+        )?;
+        Ok((result, preflight_ms))
+    }
+
+    #[doc(hidden)]
+    pub fn execute_prepared_effective_bytes_to_file(
+        effective_bytes: &[u8],
+        input_path: &Path,
+        output_pdf_path: &Path,
+        conversion: &PreparedConversion<'_>,
+        strict: bool,
+        overwrite: bool,
+        measure_preflight: bool,
+    ) -> Result<(TaskResult, f64), TaskError> {
+        let config = TaskFileConfig {
+            input_path,
+            output_pdf_path,
+            options: conversion.options,
+            strict,
+            overwrite,
+        };
+        let mut preflight_ms = 0.0;
+        let result = Self::execute_effective_bytes(
+            effective_bytes,
+            &config,
+            conversion,
+            measure_preflight.then_some(&mut preflight_ms),
+        )?;
         Ok((result, preflight_ms))
     }
 
     fn execute_effective_bytes(
         effective_bytes: &[u8],
         config: &TaskFileConfig<'_>,
+        conversion: &PreparedConversion<'_>,
         preflight_ms: Option<&mut f64>,
     ) -> Result<TaskResult, TaskError> {
         let t_start = Instant::now();
 
         // 1. Execute conversion with timing
         let t_conv = Instant::now();
-        let mut output = convert_with_preflight_hook(effective_bytes, config.options, || {
-            if let Some(preflight_ms) = preflight_ms {
-                *preflight_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
-            }
-        })
-        .map_err(TaskError::Conversion)?;
+        let mut output = conversion
+            .convert_with_preflight_hook(effective_bytes, || {
+                if let Some(preflight_ms) = preflight_ms {
+                    *preflight_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
+                }
+            })
+            .map_err(TaskError::Conversion)?;
         let conversion_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
 
         // 2. Extension mismatch diagnostic (inspected on post-decryption bytes)

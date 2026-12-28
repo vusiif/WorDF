@@ -6,7 +6,7 @@ use std::io::{Cursor, Write};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
-use wordf::{convert, ConversionErrorKind, ConversionOptions, InputFormat};
+use wordf::{convert, ConversionErrorKind, ConversionOptions, InputFormat, PreparedConversion};
 
 fn make_test_docx(text: &str) -> Vec<u8> {
     let mut buf = Cursor::new(Vec::new());
@@ -70,6 +70,34 @@ fn test_consumer_convert_valid_docx_bytes() {
         "Real page count must be >= 1, got {}",
         result.page_count
     );
+}
+
+#[test]
+fn prepared_conversion_reuses_custom_fallback_across_threads() {
+    let docx = make_test_docx("共享字体");
+    let font_bytes = include_bytes!("../assets/fonts/LXGWWenKaiLite-Regular.ttf");
+    let mut chain = wordf::FontFallbackChain::new();
+    assert!(chain.push(
+        wordf::EMBEDDED_CJK_FONT_NAME.to_owned(),
+        font_bytes.to_vec(),
+    ));
+    let options = ConversionOptions {
+        fallback_font_name: Some(wordf::EMBEDDED_CJK_FONT_NAME.to_owned()),
+        fallback_font_bytes: Some(font_bytes.to_vec()),
+        fallback_chain: Some(chain),
+        ..Default::default()
+    };
+    let conversion = PreparedConversion::new(&options);
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| conversion.convert(&docx).expect("convert with shared font"));
+        let second = scope.spawn(|| conversion.convert(&docx).expect("convert with shared font"));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let single = convert(&docx, &options).expect("convert with custom font");
+    assert_eq!(first.pdf, single.pdf);
+    assert_eq!(second.pdf, single.pdf);
+    assert_eq!(first.warnings, single.warnings);
+    assert_eq!(second.warnings, single.warnings);
 }
 
 #[test]
