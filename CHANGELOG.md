@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Lite builds skip the Zstandard dependency used to compress the embedded CJK font.
+
 ## [2.0.0] - 2026-12-27
 
 See [Migrating from 1.1](README.md#migrating-from-11) for Rust API changes.

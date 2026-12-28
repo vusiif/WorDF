@@ -207,7 +207,7 @@ WorDF is engineered for ultra-lightweight deployments:
 | Cargo Feature Flag | Default | Release Size | Description |
 |---|:---:|:---:|---|
 | `embedded-cjk-font` | **Yes** | **~10.7–12.8 MB** | Bundles Zstandard (level 22) compressed CJK font in binary with lazy runtime decompression. Zero external setup needed. |
-| `--no-default-features` | No | **~4.9 MB** | Disables font bundling for cloud, container, and embedded environments where system fonts are already present or for non-CJK workloads. |
+| `--no-default-features` | No | **~4.9 MB** | Skips font bundling and its Zstandard build dependency. Use this build with system fonts or for non-CJK workloads. |
 
 ---
 

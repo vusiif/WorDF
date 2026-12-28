@@ -23,7 +23,7 @@ zstd = { version = "0.13", default-features = false, optional = true }
 libc = "=0.2.191"
 
 [build-dependencies]
-zstd = "0.13"
+zstd = { version = "0.13", optional = true }
 
 [features]
 default = ["embedded-cjk-font"]
