@@ -11,6 +11,7 @@ use crate::model::{
     SectionProperties, Table, Textbox,
 };
 
+use super::image_jpeg::{encode_jpeg, encode_smaller_jpeg};
 use super::image_resize::resize_lanczos3;
 
 /// Per-image effect XObject names (shadow, glow, inner shadow, reflection).
@@ -61,10 +62,6 @@ pub(super) struct EmbeddedImages {
 // the source pixels instead, which is where "never downsample" came from.
 const DOWNSAMPLE_DPI_THRESHOLD: f32 = 192.0;
 const DOWNSAMPLE_DPI_TARGET: f32 = 192.0;
-// Word's online export writes every JPEG at libjpeg quality 75 (all 30 across
-// six references); at 85 our files outgrew Word's once re-encoding became
-// unconditional.
-const JPEG_QUALITY: u8 = 75;
 
 /// If pixel dimensions far exceed what's needed at the display size, return
 /// target pixel dimensions for downscaling. Returns `None` if no downscaling needed.
@@ -115,19 +112,6 @@ fn apply_lum(samples: &mut [u8], bright: f32, contrast: f32) {
     });
     for s in samples {
         *s = lut[*s as usize];
-    }
-}
-
-/// Encode an RGB image as JPEG, returning the bytes. Returns `None` on failure.
-fn encode_jpeg(rgb: &image::RgbImage) -> Option<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, JPEG_QUALITY);
-    match encoder.encode_image(rgb) {
-        Ok(()) => Some(buf),
-        Err(e) => {
-            log::warn!("JPEG encode failed: {e}");
-            None
-        }
     }
 }
 
@@ -502,22 +486,16 @@ fn embed_image_xobject(
                 None
             };
 
-            // Try both JPEG and Flate, pick whichever is smaller.
-            // JPEG wins for photographic content; Flate wins for synthetic/chart images.
+            // Prefer JPEG only if it is strictly smaller than the Flate stream.
             let compressed_rgb = miniz_oxide::deflate::compress_to_vec_zlib(&rgb_data, 6);
             let rgb = image::RgbImage::from_raw(w, h, rgb_data)
                 .expect("RGB data size matches dimensions");
-            let jpeg_buf = encode_jpeg(&rgb);
-
-            let use_jpeg = jpeg_buf
-                .as_ref()
-                .is_some_and(|j| j.len() < compressed_rgb.len());
-
-            let (filter, data) = if use_jpeg {
-                (Filter::DctDecode, jpeg_buf.unwrap())
-            } else {
-                (Filter::FlateDecode, compressed_rgb)
-            };
+            let (filter, data) =
+                if let Some(jpeg_buf) = encode_smaller_jpeg(&rgb, compressed_rgb.len()) {
+                    (Filter::DctDecode, jpeg_buf)
+                } else {
+                    (Filter::FlateDecode, compressed_rgb)
+                };
             write_image_xobject(pdf, xobj_ref, &data, filter, w, h, smask_ref);
         }
         ImageFormat::Emf => {

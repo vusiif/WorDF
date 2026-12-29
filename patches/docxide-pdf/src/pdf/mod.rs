@@ -12,6 +12,7 @@ mod fonts;
 mod footnotes;
 mod header_footer;
 mod helpers;
+mod image_jpeg;
 mod image_resize;
 mod images;
 mod layout;
