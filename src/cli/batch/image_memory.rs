@@ -6,15 +6,55 @@ use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::NsReader;
 
 const DRAWING_NS: &[u8] = b"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+const ART_NS: &[u8] = b"http://schemas.openxmlformats.org/drawingml/2006/main";
+const PICTURE_NS: &[u8] = b"http://schemas.openxmlformats.org/drawingml/2006/picture";
 const WORD_NS: &[u8] = b"http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const RENDER_DPI: u64 = 192;
 const EMU_PER_INCH: u64 = 914_400;
 
 #[derive(Clone, Copy)]
 pub(super) struct Png {
-    pub(super) width: u64,
-    pub(super) height: u64,
-    pub(super) depth: u8,
+    width: u64,
+    height: u64,
+    depth: u8,
+    row_decode_bytes_per_pixel: Option<u64>,
+}
+
+impl Png {
+    pub(super) fn from_header(width: u64, height: u64, prefix: &[u8]) -> Option<Self> {
+        let row_decode_bytes_per_pixel = match prefix.get(24..29) {
+            Some([8, 2 | 6, 0, 0, 0]) => Some(4),
+            Some([16, 2, 0, 0, 0]) if opaque_before_image_data(prefix) => Some(6),
+            _ => None,
+        };
+        Some(Self {
+            width,
+            height,
+            depth: *prefix.get(24)?,
+            row_decode_bytes_per_pixel,
+        })
+    }
+}
+
+fn opaque_before_image_data(prefix: &[u8]) -> bool {
+    // A 16-bit RGB PNG with tRNS can decode to four channels. Only use the
+    // three-channel estimate if the bounded probe reaches IDAT first.
+    let Some(mut chunks) = prefix.get(33..) else {
+        return false;
+    };
+    while let Some(header) = chunks.get(..8) {
+        match &header[4..8] {
+            b"IDAT" => return true,
+            b"tRNS" | b"IEND" | b"acTL" => return false,
+            _ => {}
+        }
+        let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        let Some(next) = length.checked_add(12).and_then(|end| chunks.get(end..)) else {
+            return false;
+        };
+        chunks = next;
+    }
+    false
 }
 
 pub(super) struct DrawingExtents {
@@ -23,6 +63,10 @@ pub(super) struct DrawingExtents {
     inline_count: usize,
     extent_count: usize,
     allow_shared_scratch: bool,
+    direct_inline_extents: usize,
+    inline_pictures: usize,
+    blips: usize,
+    plain_inline: bool,
 }
 
 fn pixels_at_render_dpi(element: &BytesStart<'_>, name: &[u8]) -> Option<u64> {
@@ -39,12 +83,18 @@ impl DrawingExtents {
             inline_count: 0,
             extent_count: 0,
             allow_shared_scratch: true,
+            direct_inline_extents: 0,
+            inline_pictures: 0,
+            blips: 0,
+            plain_inline: true,
         }
     }
 
     pub(super) fn observe_xml(&mut self, xml: &[u8], complete: bool) {
         self.allow_shared_scratch &= complete;
         let mut reader = NsReader::from_reader(xml);
+        let mut depth = 0usize;
+        let mut inline_depth = None;
         loop {
             let (namespace, event) = match reader.read_resolved_event() {
                 Ok(event) => event,
@@ -53,17 +103,40 @@ impl DrawingExtents {
                     return;
                 }
             };
-            let element = match event {
-                Event::Start(element) | Event::Empty(element) => element,
-                Event::Eof => return,
+            let (element, opens) = match event {
+                Event::Start(element) => (element, true),
+                Event::Empty(element) => (element, false),
+                Event::End(_) => {
+                    if inline_depth == Some(depth) {
+                        inline_depth = None;
+                    }
+                    let Some(parent) = depth.checked_sub(1) else {
+                        self.allow_shared_scratch = false;
+                        return;
+                    };
+                    depth = parent;
+                    continue;
+                }
+                Event::Eof => {
+                    self.allow_shared_scratch &= depth == 0;
+                    return;
+                }
                 _ => continue,
             };
+            let parent_depth = depth;
+            depth += usize::from(opens);
             let ResolveResult::Bound(Namespace(uri)) = namespace else {
                 continue;
             };
             match (uri, element.local_name().as_ref()) {
-                (DRAWING_NS, b"inline") => self.inline_count += 1,
+                (DRAWING_NS, b"inline") => {
+                    self.inline_count += 1;
+                    if opens {
+                        inline_depth = Some(depth);
+                    }
+                }
                 (DRAWING_NS, b"extent") => {
+                    self.direct_inline_extents += usize::from(inline_depth == Some(parent_depth));
                     if let (Some(width), Some(height)) = (
                         pixels_at_render_dpi(&element, b"cx"),
                         pixels_at_render_dpi(&element, b"cy"),
@@ -78,12 +151,28 @@ impl DrawingExtents {
                 (DRAWING_NS, b"anchor") | (WORD_NS, b"pict" | b"object") => {
                     self.allow_shared_scratch = false;
                 }
+                (PICTURE_NS, b"pic") if inline_depth.is_some() => self.inline_pictures += 1,
+                (ART_NS, b"blip") => self.blips += 1,
+                (ART_NS, b"srcRect" | b"effectLst" | b"effectDag") => self.plain_inline = false,
+                (ART_NS, b"graphicData") if inline_depth.is_some() => {
+                    self.plain_inline &= element
+                        .try_get_attribute("uri")
+                        .ok()
+                        .flatten()
+                        .is_some_and(|uri| uri.value.as_ref() == PICTURE_NS);
+                }
                 _ => {}
             }
         }
     }
 
     pub(super) fn png_bytes(&self, images: &[Png], other_image_bytes: u64) -> u64 {
+        if let (0, [png]) = (other_image_bytes, images) {
+            if let Some(bytes) = self.row_scaled_png_bytes(png) {
+                return bytes;
+            }
+        }
+
         // Only share resize scratch when all pictures are accounted for as small inline PNGs.
         let share_scratch = self.allow_shared_scratch
             && other_image_bytes == 0
@@ -110,7 +199,7 @@ impl DrawingExtents {
             }
 
             let output_bytes = self.width * self.height * 8;
-            // Retain the calibrated full-intermediate allowance for PNG scheduling.
+            // Retain the calibrated full-intermediate allowance for other layouts.
             let resize_bytes = 16 * png.width * self.height;
             let decode_bytes = pixels * if deep { 8 } else { 4 };
             if share_scratch {
@@ -122,11 +211,96 @@ impl DrawingExtents {
         }
         other_image_bytes + retained + scratch_peak
     }
+
+    fn row_scaled_png_bytes(&self, png: &Png) -> Option<u64> {
+        let decode = png.row_decode_bytes_per_pixel?;
+        // Use the smaller estimate only for a single fully inspected picture
+        // whose inline extent guarantees downscaling in both dimensions.
+        if !self.allow_shared_scratch
+            || !self.plain_inline
+            || self.inline_count != 1
+            || self.extent_count != 1
+            || self.direct_inline_extents != 1
+            || self.inline_pictures != 1
+            || self.blips != 1
+            || !(5..=png.width / 2).contains(&self.width)
+            || !(5..=png.height / 2).contains(&self.height)
+        {
+            return None;
+        }
+
+        let source_pixels = png.width * png.height;
+        // Row data, sampling weights, their allocation slack and decoder lines.
+        let scratch = 128 * (png.width + png.height);
+        // Retained resized pixels, RGBA conversion, RGB/alpha split, and
+        // transient encoded buffers before the selected stream goes into the PDF.
+        let output = 24 * self.width * self.height;
+        // The fallback decoder can allocate a four-channel source buffer
+        // before declining a failed 16-bit image.
+        let fallback_decode = source_pixels * if png.depth == 16 { 8 } else { 4 };
+        Some((source_pixels * decode + output).max(fallback_decode) + scratch)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_rgb_cost_requires_a_verified_opaque_prefix() {
+        let mut header = vec![0; 33];
+        header[24..29].copy_from_slice(&[16, 2, 0, 0, 0]);
+        let mut opaque = header.clone();
+        opaque.extend(b"\0\0\0\0sRGB\0\0\0\0\0\0\0\0IDAT");
+        let mut transparent = header.clone();
+        transparent.extend(b"\0\0\0\0tRNS\0\0\0\0\0\0\0\0IDAT");
+        for (prefix, bytes) in [
+            (header.as_slice(), None),
+            (opaque.as_slice(), Some(6)),
+            (transparent.as_slice(), None),
+        ] {
+            let png = Png::from_header(3600, 2600, prefix).unwrap();
+            assert_eq!(png.row_decode_bytes_per_pixel, bytes);
+        }
+    }
+
+    #[test]
+    fn row_estimate_requires_a_complete_plain_picture_with_direct_extent() {
+        let drawing = format!(
+            "<wp:inline xmlns:wp=\"{}\" xmlns:a=\"{}\" xmlns:pic=\"{}\">
+                <wp:extent cx=\"4572000\" cy=\"3265714\"/>
+                <a:graphicData uri=\"{}\"><pic:pic><a:blip/></pic:pic></a:graphicData>
+            </wp:inline>",
+            std::str::from_utf8(DRAWING_NS).unwrap(),
+            std::str::from_utf8(ART_NS).unwrap(),
+            std::str::from_utf8(PICTURE_NS).unwrap(),
+            std::str::from_utf8(PICTURE_NS).unwrap(),
+        );
+        let png = Png {
+            width: 3600,
+            height: 2600,
+            depth: 16,
+            row_decode_bytes_per_pixel: Some(6),
+        };
+        let estimate = |xml: &str, complete| {
+            let mut extents = DrawingExtents::new();
+            extents.observe_xml(xml.as_bytes(), complete);
+            extents.row_scaled_png_bytes(&png)
+        };
+        assert_eq!(
+            estimate(&drawing, true),
+            Some(8 * 3600 * 2600 + 128 * (3600 + 2600))
+        );
+        let cropped = drawing.replace("<a:blip/>", "<a:blip/><a:srcRect l=\"50000\"/>");
+        let nested_extent = drawing
+            .replace("<wp:extent", "<a:graphic><wp:extent")
+            .replace("cy=\"3265714\"/>", "cy=\"3265714\"/></a:graphic>");
+        let wide = drawing.replace("4572000", "12801600");
+        assert_eq!(estimate(&drawing, false), None);
+        for guarded in [&cropped, &nested_extent, &wide] {
+            assert_eq!(estimate(guarded, true), None);
+        }
+    }
 
     #[test]
     fn small_inline_pngs_share_resize_scratch_but_large_resizes_and_deep_pngs_cost_more() {
@@ -135,11 +309,13 @@ mod tests {
                 width: 2800,
                 height: 1900,
                 depth: 8,
+                row_decode_bytes_per_pixel: Some(4),
             },
             Png {
                 width: 2200,
                 height: 1700,
                 depth: 8,
+                row_decode_bytes_per_pixel: Some(4),
             },
         ];
         let drawing_namespace = std::str::from_utf8(DRAWING_NS).unwrap();

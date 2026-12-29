@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Batch conversions reuse parsed fallback fonts across workers. The renderer shares font bytes with the fallback chain and skips copying fonts it has already registered.
 - Lanczos3 downscaling of integer raster images reuses one intermediate row while preserving the original sampling and rounding.
 - Memory-budgeted batches can start a limited number of smaller jobs while the first queued job waits for memory.
+- Batch memory estimates account for the smaller Lanczos workspace when a document contains one strongly downscaled inline PNG with a supported pixel format.
 
 ## [2.0.0] - 2026-12-27
 

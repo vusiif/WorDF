@@ -86,11 +86,11 @@ fn estimate_docx_memory(path: &Path) -> Option<u64> {
                 return None;
             }
             if matches!(image_type, imagesize::ImageType::Png) {
-                pngs.push(Png {
-                    width: dimensions.width as u64,
-                    height: dimensions.height as u64,
-                    depth: *prefix.get(24)?,
-                });
+                pngs.push(Png::from_header(
+                    dimensions.width as u64,
+                    dimensions.height as u64,
+                    &prefix,
+                )?);
             } else {
                 other_image_bytes += pixels as u64 * 8;
             }
