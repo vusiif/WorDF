@@ -101,6 +101,40 @@ fn prepared_conversion_reuses_custom_fallback_across_threads() {
 }
 
 #[test]
+fn custom_fallback_infers_family_name_from_font_file() {
+    // The first family record in this font is distinct from the embedded alias.
+    let family = "霞鶩文楷 輕便版";
+    let docx = make_test_docx("中文");
+    let options = ConversionOptions {
+        fallback_font_bytes: Some(
+            include_bytes!("../assets/fonts/LXGWWenKaiLite-Regular.ttf").to_vec(),
+        ),
+        ..Default::default()
+    };
+
+    let analysis = wordf::analyze_document(&docx, &options).expect("analyze with inferred family");
+    let conversion = convert(&docx, &options).expect("convert with inferred family");
+    assert!(conversion.pdf.starts_with(b"%PDF-"));
+
+    for warnings in [&analysis.warnings, &conversion.warnings] {
+        let warning = warnings
+            .iter()
+            .find(|warning| warning.code == "font.fallback")
+            .expect("document should use fallback coverage");
+        assert!(warning.message.contains(family), "{}", warning.message);
+    }
+
+    let explicit = ConversionOptions {
+        fallback_font_name: Some("WorDF Custom Font".to_string()),
+        ..options
+    };
+    assert_eq!(
+        explicit.font_resolver().resolve_glyph('中'),
+        Some("WorDF Custom Font")
+    );
+}
+
+#[test]
 fn test_consumer_reject_invalid_magic_bytes() {
     let invalid_bytes = b"This is a plain text file, not a Word document.";
     let options = ConversionOptions::default();

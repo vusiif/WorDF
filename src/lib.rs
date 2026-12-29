@@ -43,7 +43,8 @@ pub enum InputFormat {
 pub struct ConversionOptions {
     /// Expected input format or Auto.
     pub format: InputFormat,
-    /// Optional explicit CJK fallback font family name.
+    /// Optional explicit CJK fallback font family name. When omitted, the family
+    /// name is read from `fallback_font_bytes` if available.
     pub fallback_font_name: Option<String>,
     /// Optional explicit CJK fallback font file bytes (for cmap pre-flight).
     pub fallback_font_bytes: Option<Vec<u8>>,
@@ -99,13 +100,14 @@ impl ConversionOptions {
     /// resolution is actually needed, avoiding overhead for pure-ASCII or custom-font documents.
     pub fn font_resolver(&self) -> font::FontResolver {
         let has_embedded = font::has_embedded_cjk_font();
-        let fallback_name = self.fallback_font_name.clone().or_else(|| {
-            if has_embedded {
-                Some(font::EMBEDDED_CJK_FONT_NAME.to_string())
-            } else {
-                None
-            }
-        });
+        let fallback_name = self
+            .fallback_font_name
+            .clone()
+            .or_else(|| {
+                let bytes = self.fallback_font_bytes.as_deref()?;
+                font::extract_font_family_names(bytes).into_iter().next()
+            })
+            .or_else(|| has_embedded.then(|| font::EMBEDDED_CJK_FONT_NAME.to_string()));
 
         let mut available = self.available_font_names.clone();
         for name in font::embedded_cjk_font_names() {
