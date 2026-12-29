@@ -1,8 +1,9 @@
 //! Office Open XML (DOCX) ZIP container pre-flight validation.
 //! License: GPL-3.0-or-later
 
+use imagesize::ImageType;
 use std::collections::HashSet;
-use std::io::{Cursor, ErrorKind, Read};
+use std::io::{self, Cursor, Read};
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::{ConversionError, ConversionErrorKind};
@@ -16,8 +17,40 @@ pub const MAX_IMAGE_DIMENSION: usize = 8_192;
 pub const MAX_IMAGE_PIXELS: usize = 67_108_864; // 64 Mpx (8192 x 8192)
 pub const MAX_COMPRESSION_RATIO: u64 = 100;
 
-// Dimensions can follow long metadata (e.g. JPEG EXIF), so keep the whole image.
-const MAX_IMAGE_CAPTURE_BYTES: usize = MAX_DOCX_MEDIA_BYTES as usize;
+const IMAGE_HEADER_BYTES: u64 = 64 * 1024;
+
+fn requires_extended_image_probe(header: &[u8]) -> bool {
+    match imagesize::image_type(header) {
+        // The complete prefix can change the selected dimensions or footer check.
+        Ok(ImageType::Heif(_) | ImageType::Ico | ImageType::Tga) => true,
+        // These formats may place dimensions after large metadata or at an offset.
+        Ok(
+            ImageType::Exr
+            | ImageType::Hdr
+            | ImageType::Ilbm
+            | ImageType::Jpeg
+            | ImageType::Jxl
+            | ImageType::Pnm
+            | ImageType::Tiff,
+        ) => imagesize::blob_size(header).is_err(),
+        Ok(_) => false,
+        // TGA recognition can depend on the footer even when the header heuristic fails.
+        Err(_) => matches!(header, [_, 0 | 1, 1 | 2 | 3 | 9 | 10 | 11, ..]),
+    }
+}
+
+fn read_entry_with_image_probe(mut entry: impl Read, probe: &mut Vec<u8>) -> io::Result<u64> {
+    probe.clear();
+    entry.by_ref().take(IMAGE_HEADER_BYTES).read_to_end(probe)?;
+    if probe.len() as u64 == IMAGE_HEADER_BYTES && requires_extended_image_probe(probe) {
+        entry
+            .by_ref()
+            .take(MAX_DOCX_MEDIA_BYTES - IMAGE_HEADER_BYTES)
+            .read_to_end(probe)?;
+    }
+    // Continue through EOF so the ZIP reader verifies CRC and all bytes count toward limits.
+    Ok(probe.len() as u64 + io::copy(&mut entry, &mut io::sink())?)
+}
 
 fn has_illegal_zip_path(name: &str) -> bool {
     name.split(['/', '\\']).any(|s| s == "..")
@@ -84,7 +117,7 @@ pub(crate) fn validate_docx_zip_limits(
     let mut has_document_xml = false;
     let mut has_rels = false;
     let mut total_uncompressed: u64 = 0;
-    let mut chunk = [0u8; 8192];
+    let mut image_buf = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::with_capacity(entry_count);
 
     for i in 0..entry_count {
@@ -151,29 +184,11 @@ pub(crate) fn validate_docx_zip_limits(
         let remaining_total = MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
         let entry_limit = part_limit.min(remaining_total);
 
-        let mut actual_bytes: u64 = 0;
-        let mut image_buf = Vec::new();
-        let mut bounded = file.take(entry_limit.saturating_add(1));
-
-        loop {
-            match bounded.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    actual_bytes = actual_bytes.saturating_add(n as u64);
-                    if image_buf.len() < MAX_IMAGE_CAPTURE_BYTES {
-                        let need = MAX_IMAGE_CAPTURE_BYTES - image_buf.len();
-                        image_buf.extend_from_slice(&chunk[..n.min(need)]);
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    return Err(ConversionError {
-                        kind: ConversionErrorKind::CorruptInput,
-                        message: format!("Failed to decompress DOCX ZIP entry '{}': {}", name, e),
-                    });
-                }
-            }
-        }
+        let actual_bytes = read_entry_with_image_probe(file.take(entry_limit + 1), &mut image_buf)
+            .map_err(|e| ConversionError {
+                kind: ConversionErrorKind::CorruptInput,
+                message: format!("Failed to decompress DOCX ZIP entry '{}': {}", name, e),
+            })?;
 
         // Enforce per-part limit on actual decompressed bytes
         if actual_bytes > part_limit {
@@ -448,9 +463,63 @@ mod tests {
         jpeg.extend_from_slice(&10_000u16.to_be_bytes());
         jpeg.extend_from_slice(&10_000u16.to_be_bytes());
         jpeg.extend_from_slice(&[3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
-        let docx = make_docx_with_extra(&[("word/media/a.jpg", &jpeg, CompressionMethod::Stored)]);
+        let docx = make_docx_with_extra(&[("custom/photo.bin", &jpeg, CompressionMethod::Stored)]);
         let err = validate_docx_package(&docx).unwrap_err();
         assert_eq!(err.kind, ConversionErrorKind::ResourceLimit);
+    }
+
+    #[test]
+    fn test_image_probe_reuses_buffer_and_counts_beyond_header() {
+        let mut probe = Vec::new();
+        let mut png = make_png_header(100, 100);
+        png.resize(IMAGE_HEADER_BYTES as usize + 32, 0);
+        let xml = b"<p>text</p>".repeat(8192);
+
+        assert_eq!(
+            read_entry_with_image_probe(png.as_slice(), &mut probe).unwrap(),
+            png.len() as u64
+        );
+        assert_eq!(probe.len() as u64, IMAGE_HEADER_BYTES);
+        assert!(imagesize::blob_size(&probe).is_ok());
+        let capacity = probe.capacity();
+
+        assert_eq!(
+            read_entry_with_image_probe(xml.as_slice(), &mut probe).unwrap(),
+            xml.len() as u64
+        );
+        assert_eq!(&probe, &xml[..IMAGE_HEADER_BYTES as usize]);
+        assert_eq!(probe.capacity(), capacity);
+        assert!(imagesize::blob_size(&probe).is_err());
+
+        let short = b"<p/>";
+        assert_eq!(
+            read_entry_with_image_probe(short.as_slice(), &mut probe).unwrap(),
+            short.len() as u64
+        );
+        assert_eq!(probe, short);
+        assert_eq!(probe.capacity(), capacity);
+    }
+
+    #[test]
+    fn test_image_probe_preserves_tga_footer_detection() {
+        let mut tga = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 100, 0, 24, 0x10];
+        tga.resize(tga.len() + 256 * 100 * 3, 0);
+        tga.extend_from_slice(b"\0\0\0\0\0\0\0\0TRUEVISION-XFILE.\0");
+        assert!(imagesize::image_type(&tga[..IMAGE_HEADER_BYTES as usize]).is_err());
+
+        let mut probe = Vec::new();
+        assert_eq!(
+            read_entry_with_image_probe(tga.as_slice(), &mut probe).unwrap(),
+            tga.len() as u64
+        );
+        assert_eq!(imagesize::image_type(&probe).unwrap(), ImageType::Tga);
+        assert_eq!(
+            imagesize::blob_size(&probe).unwrap(),
+            imagesize::ImageSize {
+                width: 256,
+                height: 100
+            }
+        );
     }
 
     #[test]
