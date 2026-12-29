@@ -24,7 +24,10 @@ pub(crate) struct EmfHeader {
 
 impl EmfHeader {
     pub(crate) fn bounds_size(&self) -> (i32, i32) {
-        (self.bounds.2 - self.bounds.0, self.bounds.3 - self.bounds.1)
+        (
+            self.bounds.2.saturating_sub(self.bounds.0),
+            self.bounds.3.saturating_sub(self.bounds.1),
+        )
     }
 }
 
@@ -213,10 +216,10 @@ pub(crate) fn for_each_record(data: &[u8], mut f: impl FnMut(&EmfRecord) -> bool
 /// Same walk without decoding: `f(record_type, payload)`.
 fn for_each_raw_record(data: &[u8], mut f: impl FnMut(u32, &[u8]) -> bool) {
     let mut i = 0usize;
-    while i + 8 <= data.len() {
-        let rec_type = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
-        let rec_size = u32::from_le_bytes(data[i + 4..i + 8].try_into().unwrap()) as usize;
-        if rec_size < 8 || i + rec_size > data.len() {
+    while let Some(header) = data[i..].get(..8) {
+        let rec_type = u32::from_le_bytes(header[..4].try_into().unwrap());
+        let rec_size = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        if rec_size < 8 || rec_size > data.len() - i {
             return;
         }
         if !f(rec_type, &data[i + 8..i + rec_size]) || rec_type == 14 {
@@ -341,7 +344,7 @@ fn decode_dib_at(payload: &[u8], fields: usize) -> Option<Vec<u8>> {
     if bmi.len() < 40 || bits.is_empty() {
         return None;
     }
-    Some(super::wmf::bmp_from_parts(bmi, bits))
+    super::wmf::bmp_from_parts(bmi, bits)
 }
 
 fn decode_polybezier16(payload: &[u8]) -> Option<Vec<(i16, i16)>> {
@@ -350,19 +353,14 @@ fn decode_polybezier16(payload: &[u8]) -> Option<Vec<(i16, i16)>> {
         return None;
     }
     let count = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
-    let pts_start = 20;
-    let need = pts_start + count * 4;
-    if payload.len() < need {
-        return None;
-    }
-    let mut pts = Vec::with_capacity(count);
-    for k in 0..count {
-        let off = pts_start + k * 4;
-        let x = i16::from_le_bytes(payload[off..off + 2].try_into().unwrap());
-        let y = i16::from_le_bytes(payload[off + 2..off + 4].try_into().unwrap());
-        pts.push((x, y));
-    }
-    Some(pts)
+    let points = payload[20..].get(..count.checked_mul(4)?)?;
+    let (points, _) = points.as_chunks::<4>();
+    Some(
+        points
+            .iter()
+            .map(|&[x0, x1, y0, y1]| (i16::from_le_bytes([x0, x1]), i16::from_le_bytes([y0, y1])))
+            .collect(),
+    )
 }
 
 /// EMF COLORREF packs color as 0x00BBGGRR.
@@ -442,16 +440,22 @@ fn decode_exttextoutw(payload: &[u8]) -> Option<EmfRecord> {
     let off_string = (u32_at(40)? as usize).checked_sub(8)?;
     let options = u32_at(44)?;
     let units: Vec<u16> = payload
-        .get(off_string..off_string + chars * 2)?
+        .get(off_string..off_string.checked_add(chars.checked_mul(2)?)?)?
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     // ETO_PDY: the array holds an (x, y) pair per character.
     let stride = if options & 0x2000 != 0 { 2 } else { 1 };
     let dx = match u32_at(64).filter(|&o| o >= 8) {
-        Some(off) => (0..chars)
-            .map(|k| u32_at(off as usize - 8 + k * stride * 4).map(|v| v as i32))
-            .collect::<Option<Vec<_>>>()
+        Some(off) => payload
+            .get(off as usize - 8..)
+            .and_then(|rest| rest.get(..chars.checked_mul(stride * 4)?))
+            .map(|offsets| {
+                offsets
+                    .chunks_exact(stride * 4)
+                    .map(|entry| i32::from_le_bytes(entry[..4].try_into().unwrap()))
+                    .collect()
+            })
             .unwrap_or_default(),
         None => Vec::new(),
     };

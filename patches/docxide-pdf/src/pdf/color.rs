@@ -66,6 +66,9 @@ pub(super) fn generate_shadow_mask(
     blur_radius: f32,
     alpha: f32,
 ) -> (Vec<u8>, u32, u32) {
+    let blur_radius = blur_radius
+        .max(0.0)
+        .min(MAX_SHADOW_MASK_DIM as f32 / SHADOW_SCALE);
     let total_w = (width_pt + 2.0 * blur_radius).max(0.0);
     let total_h = (height_pt + 2.0 * blur_radius).max(0.0);
     let px_w = ((total_w * SHADOW_SCALE).ceil().max(1.0) as u32).clamp(1, MAX_SHADOW_MASK_DIM);
@@ -211,11 +214,14 @@ pub(super) fn draw_image_shadow(
 
 /// Generate a soft-edge mask: fully opaque interior, fading to transparent
 /// at the edges over `radius_px` pixels. Analytical distance-to-edge formula.
-pub(super) fn generate_soft_edge_mask(w: u32, h: u32, radius_px: f32) -> Vec<u8> {
-    let mut mask = vec![0u8; (w * h) as usize];
-    if radius_px <= 0.0 {
+pub(super) fn generate_soft_edge_mask(w: u32, h: u32, radius_px: f32) -> Option<Vec<u8>> {
+    if !crate::raster_limits::valid_raster_size(w, h) {
+        return None;
+    }
+    let mut mask = vec![0u8; (w as usize).checked_mul(h as usize)?];
+    if !radius_px.is_finite() || radius_px <= 0.0 {
         mask.fill(255);
-        return mask;
+        return Some(mask);
     }
     for y in 0..h {
         for x in 0..w {
@@ -226,7 +232,7 @@ pub(super) fn generate_soft_edge_mask(w: u32, h: u32, radius_px: f32) -> Vec<u8>
             mask[(y * w + x) as usize] = (v * 255.0).round() as u8;
         }
     }
-    mask
+    Some(mask)
 }
 
 /// Generate an inner shadow mask: opaque border that fades inward via blur.
@@ -238,6 +244,9 @@ pub(super) fn generate_inner_shadow_mask(
     blur_radius: f32,
     alpha: f32,
 ) -> (Vec<u8>, u32, u32) {
+    let blur_radius = blur_radius
+        .max(0.0)
+        .min(MAX_SHADOW_MASK_DIM as f32 / SHADOW_SCALE);
     let px_w =
         ((width_pt.max(0.0) * SHADOW_SCALE).ceil().max(1.0) as u32).clamp(1, MAX_SHADOW_MASK_DIM);
     let px_h =

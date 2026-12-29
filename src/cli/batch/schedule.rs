@@ -56,6 +56,7 @@ fn estimate_docx_memory(path: &Path) -> Option<u64> {
     let mut other_image_bytes = 0u64;
     let mut pngs = Vec::new();
     let mut drawings = DrawingExtents::new();
+    let mut incomplete_xml = false;
     let mut prefix = Vec::new();
     for index in 0..archive.len() {
         let entry = archive.by_index(index).ok()?;
@@ -73,9 +74,15 @@ fn estimate_docx_memory(path: &Path) -> Option<u64> {
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xml"));
         prefix.clear();
         entry
-            .take(IMAGE_HEADER_BYTES)
+            .take(IMAGE_HEADER_BYTES + 1)
             .read_to_end(&mut prefix)
             .ok()?;
+        let bytes_read = prefix.len() as u64;
+        let complete = bytes_read <= IMAGE_HEADER_BYTES;
+        if (complete && bytes_read != entry_size) || bytes_read > entry_size {
+            return None;
+        }
+        prefix.truncate(IMAGE_HEADER_BYTES as usize);
         if let Ok(image_type) = imagesize::image_type(&prefix) {
             let dimensions = imagesize::blob_size(&prefix).ok()?;
             let pixels = dimensions.width.checked_mul(dimensions.height)?;
@@ -95,8 +102,12 @@ fn estimate_docx_memory(path: &Path) -> Option<u64> {
                 other_image_bytes += pixels as u64 * 8;
             }
         } else if is_xml {
-            drawings.observe_xml(&prefix, prefix.len() as u64 == entry_size);
+            incomplete_xml |= !complete;
+            drawings.observe_xml(&prefix, complete);
         }
+    }
+    if incomplete_xml && (!pngs.is_empty() || other_image_bytes != 0) {
+        return None;
     }
     Some(
         WORKER_OVERHEAD

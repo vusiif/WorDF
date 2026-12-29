@@ -1102,6 +1102,8 @@ mod tests {
         assert_eq!(cjk_fallback_fonts(CjkScript::Unknown, true)[0], "MS Mincho");
     }
 
+    // Requires the upstream reference environment's installed system fonts.
+    #[cfg(feature = "upstream-test-fixtures")]
     #[test]
     fn missing_fonts_resolve_as_word_does() {
         // Rows of the fixture fonts/missing_font_substitution.

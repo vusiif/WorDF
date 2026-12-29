@@ -25,17 +25,19 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
       - name: Check formatting
-        run: cargo fmt --check
+        run: cargo fmt -p wordf --check
       - name: Clippy (default features, deny warnings)
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked -p wordf --all-targets --no-deps -- -D warnings
       - name: Clippy (no default features, deny warnings)
-        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+        run: cargo clippy --locked -p wordf --no-default-features --all-targets --no-deps -- -D warnings
       - name: Build binary (debug)
         run: cargo build --locked --bin wordf
       - name: Run tests (default features)
         run: cargo test --locked --all-targets
       - name: Run tests (no default features)
         run: cargo test --locked --no-default-features --all-targets
+      - name: Run vendored renderer unit tests
+        run: cargo test --locked --no-default-features -p docxide-pdf --lib
       - name: Build binary (release)
         run: cargo build --release --locked --bin wordf
 

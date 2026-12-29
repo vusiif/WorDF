@@ -98,7 +98,7 @@ wordf --version
 - `--format <auto|doc|docx>`: Explicit format declaration (default: `auto`).
 - `--overwrite`: Allow replacing existing regular destination files. Default is race-safe no-clobber.
 - `--strict`: Fail with a non-zero exit code if any diagnostic warning is present (no PDF is delivered).
-- `--analyze`: Inspect and diagnose document compatibility without generating a PDF (no `-o` required).
+- `--analyze`: Inspect document compatibility without generating a PDF (no `-o` required). Font coverage warnings describe preflight results. Conversion can use other renderer fonts for glyphs missing from the configured fallback, and fails if required glyphs remain unavailable.
 - `--pages <RANGE>`: Export only the specified pages (e.g. `1-3`, `2`, `1-3,5,8-10`).
 - `--password <string>`: Decryption password for password-protected documents.
 - `--password-prompt`: Read decryption password interactively from terminal without echoing.

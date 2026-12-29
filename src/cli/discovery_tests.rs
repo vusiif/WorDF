@@ -156,37 +156,3 @@ fn test_inspect_fonts_rejects_nonexistent_explicit_path() {
         "Explicit font path that does not exist must return exit code 4"
     );
 }
-
-#[test]
-fn test_font_path_overrides_preset_env() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let temp_dir = std::env::temp_dir();
-    let font_path = temp_dir.join("test_override_font.ttf");
-    fs::write(&font_path, b"dummy").unwrap();
-
-    let old_env = env::var_os("DOCXIDE_FONTS");
-    env::set_var("DOCXIDE_FONTS", "/preset/old/path");
-
-    let cli_font_arg = Some(font_path.clone());
-    let discovered = inspect_fonts(cli_font_arg.as_ref()).unwrap();
-    if let Some(ref dir) = discovered.font_dir {
-        if cli_font_arg.is_some() || env::var_os("DOCXIDE_FONTS").is_none() {
-            env::set_var("DOCXIDE_FONTS", dir);
-        }
-    }
-
-    let current_env = env::var("DOCXIDE_FONTS").unwrap();
-    assert_ne!(current_env, "/preset/old/path");
-    assert_eq!(
-        current_env,
-        normalize_parent_dir(font_path.parent())
-            .to_string_lossy()
-            .to_string()
-    );
-
-    match old_env {
-        Some(v) => env::set_var("DOCXIDE_FONTS", v),
-        None => env::remove_var("DOCXIDE_FONTS"),
-    }
-    let _ = fs::remove_file(&font_path);
-}

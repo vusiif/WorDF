@@ -91,7 +91,7 @@ fn gif_or_tiff_to_png(data: &[u8]) -> Option<Vec<u8>> {
         f @ (image::ImageFormat::Gif | image::ImageFormat::Tiff) => f,
         _ => return None,
     };
-    let img = image::load_from_memory_with_format(data, fmt).ok()?;
+    let img = crate::raster_limits::decode_raster(data, fmt).ok()?;
     let mut png = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .ok()?;

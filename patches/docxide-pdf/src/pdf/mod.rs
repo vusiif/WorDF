@@ -5719,6 +5719,7 @@ pub fn render_requiring_glyphs(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "upstream-test-fixtures")]
     #[test]
     fn space_only_wrapping_frame_is_empty_but_content_controls_keep_flow() {
         let mut doc = crate::docx::parse_bytes(include_bytes!(

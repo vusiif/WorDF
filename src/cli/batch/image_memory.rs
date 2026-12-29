@@ -188,11 +188,9 @@ impl DrawingExtents {
         }
 
         // Only share resize scratch when all pictures are accounted for as small inline PNGs.
-        let share_scratch = self.allow_shared_scratch
-            && other_image_bytes == 0
+        let share_scratch = other_image_bytes == 0
             && images.len() > 1
-            && self.inline_count == images.len()
-            && self.extent_count == images.len()
+            && self.all_plain_inline_pictures(images.len())
             && images.iter().all(|png| {
                 png.depth == 8 && self.width <= png.width / 2 && self.height <= png.height / 2
             });
@@ -203,6 +201,12 @@ impl DrawingExtents {
             let pixels = png.width * png.height;
             let deep = png.depth > 8;
             let baseline = pixels * if deep { 12 } else { 8 };
+            if !self.plain_inline {
+                // Crops can keep the source at full resolution. Effects can
+                // also retain an alpha plane or decode the source a second time.
+                retained += pixels * if deep { 20 } else { 16 };
+                continue;
+            }
             if self.width < 4
                 || self.height < 4
                 || self.width >= png.width
@@ -254,11 +258,15 @@ impl DrawingExtents {
             largest = largest.max(pixels);
         }
         // Pixel preparation and encoding finish for each image before the
-        // next one starts. Allow eight bytes per active pixel for decoded
-        // pixels and codec buffers and four per earlier pixel for retained PDF
-        // streams and allocation slack. An inline drawing can reuse the largest
-        // image, so use that size for every picture unless the old estimate is lower.
-        Some((4 * largest * (images.len() as u64 + 1)).min(8 * total))
+        // next one starts. An inline drawing can reuse the largest image, so
+        // use that size for every drawing, capped by the aggregate estimate.
+        // Keep enough for the largest active image's decoded and encoded
+        // buffers plus streams retained from the other images.
+        Some(
+            (4 * largest * (images.len() as u64 + 1))
+                .min(8 * total)
+                .max(9 * largest + 4 * (total - largest)),
+        )
     }
 
     fn row_scaled_png_bytes(&self, png: &Png) -> Option<u64> {
@@ -408,18 +416,33 @@ mod tests {
                 opaque_rgb8: true,
             },
         ];
-        let drawing_namespace = std::str::from_utf8(DRAWING_NS).unwrap();
+        let wp = std::str::from_utf8(DRAWING_NS).unwrap();
+        let a = std::str::from_utf8(ART_NS).unwrap();
+        let pic = std::str::from_utf8(PICTURE_NS).unwrap();
         let drawings = |width, height| {
+            let inline = format!(
+                r#"<wp:inline><wp:extent cx="{width}" cy="{height}"/><a:graphicData uri="{pic}"><pic:pic><a:blip/></pic:pic></a:graphicData></wp:inline>"#
+            );
             format!(
-                "<root xmlns:wp=\"{drawing_namespace}\">{}</root>",
-                format!("<wp:inline><wp:extent cx=\"{width}\" cy=\"{height}\"/></wp:inline>")
-                    .repeat(2)
+                r#"<root xmlns:wp="{wp}" xmlns:a="{a}" xmlns:pic="{pic}">{inline}{inline}</root>"#
             )
         };
         let mut bounds = DrawingExtents::new();
         bounds.observe_xml(drawings(4_572_000, 3_265_714).as_bytes(), true);
         let small = bounds.png_bytes(&images, 0);
         assert_eq!(small, 4 * 2800 * 1900 + 16 * 2800 * 686 + 2 * 960 * 686 * 8);
+
+        let cropped = drawings(4_572_000, 3_265_714).replacen(
+            "<a:blip/>",
+            "<a:blip/><a:srcRect l=\"50000\"/>",
+            1,
+        );
+        let mut guarded = DrawingExtents::new();
+        guarded.observe_xml(cropped.as_bytes(), true);
+        assert_eq!(
+            guarded.png_bytes(&images, 0),
+            16 * (2800 * 1900 + 2200 * 1700)
+        );
 
         let mut incomplete = DrawingExtents::new();
         incomplete.observe_xml(drawings(4_572_000, 3_265_714).as_bytes(), false);

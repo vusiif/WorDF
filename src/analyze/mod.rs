@@ -202,12 +202,12 @@ fn analyze_docx_package(
     if !missing_glyphs.is_empty() {
         let message = if !resolver.has_fallback() {
             format!(
-                "No CJK fallback font available for {} unmapped East Asian character(s)",
+                "Conversion requires a CJK fallback font for {} unmapped East Asian character(s)",
                 missing_glyphs.len()
             )
         } else {
             format!(
-                "Fallback font lacks glyphs for {} East Asian characters",
+                "Configured CJK fallback lacks glyphs for {} East Asian character(s); conversion may find coverage in another renderer font",
                 missing_glyphs.len()
             )
         };

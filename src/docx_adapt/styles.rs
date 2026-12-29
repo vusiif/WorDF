@@ -1,10 +1,9 @@
 //! DOCX styles.xml parser and document-default CJK font injection.
 //! License: GPL-3.0-or-later
 
-use super::xml_util::{
-    escape_xml_attr, extract_attribute_value, find_tag_closing_bracket, remove_attribute,
-    update_or_insert_attribute,
-};
+use super::xml_util::{escape_xml_attr, extract_attribute_value, find_tag_closing_bracket};
+
+use super::xml::{build_rpr_with_east_asia, direct_rpr_fonts, find_direct_tag_in_run};
 
 pub fn is_styles_part(name: &str) -> bool {
     name == "word/styles.xml"
@@ -54,31 +53,6 @@ fn find_open_tag(xml: &str, tag_name: &str, from: usize) -> Option<(usize, usize
     None
 }
 
-fn patch_rfonts_tag(
-    rf_tag: &str,
-    fallback_font: &str,
-    available_fonts: &[String],
-) -> Option<String> {
-    let already_has_cjk = extract_attribute_value(rf_tag, "w:eastAsia")
-        .map(|font_name| {
-            available_fonts
-                .iter()
-                .any(|f| f.eq_ignore_ascii_case(font_name))
-        })
-        .unwrap_or(false);
-
-    if already_has_cjk {
-        return None;
-    }
-
-    let cleaned = remove_attribute(rf_tag, "w:eastAsiaTheme");
-    Some(update_or_insert_attribute(
-        &cleaned,
-        "w:eastAsia",
-        fallback_font,
-    ))
-}
-
 fn adapt_rpr_container_block(
     block: &str,
     fallback_font: &str,
@@ -87,43 +61,42 @@ fn adapt_rpr_container_block(
 ) -> String {
     let escaped_font = escape_xml_attr(fallback_font);
 
-    // 1. Existing <w:rFonts ...>
-    if let Some((rf_start, rf_end)) = find_open_tag(block, "w:rFonts", 0) {
-        let rf_tag = &block[rf_start..=rf_end];
-        if let Some(updated_rf) = patch_rfonts_tag(rf_tag, fallback_font, available_fonts) {
-            let mut out = String::with_capacity(block.len() + 64);
-            out.push_str(&block[..rf_start]);
-            out.push_str(&updated_rf);
-            out.push_str(&block[rf_end + 1..]);
-            return out;
-        }
+    let Some(open_end) = find_tag_closing_bracket(block) else {
         return block.to_string();
-    }
-
-    // 2. Self-closing <w:rPr .../>
-    if let Some((rpr_start, rpr_end)) = find_open_tag(block, "w:rPr", 0) {
-        let rpr_tag = &block[rpr_start..=rpr_end];
-        if let Some(stripped) = rpr_tag.trim_end().strip_suffix("/>") {
-            let open_prefix = stripped.trim_end();
-            let mut out = String::with_capacity(block.len() + 64);
-            out.push_str(&block[..rpr_start]);
-            out.push_str(open_prefix);
-            out.push_str(&format!(
-                r#"><w:rFonts w:eastAsia="{}"/></w:rPr>"#,
-                escaped_font
-            ));
-            out.push_str(&block[rpr_end + 1..]);
-            return out;
+    };
+    let body = open_end + 1;
+    let container = if is_doc_defaults {
+        find_direct_tag_in_run(&block[body..], "w:rPrDefault", true)
+            .map(|(start, end)| (body + start, body + end))
+    } else {
+        Some((0, block.len()))
+    };
+    if let Some((start, end)) = container {
+        if let Some(inner) = find_tag_closing_bracket(&block[start..end]) {
+            let inner = start + inner + 1;
+            if let Some((rpr_start, rpr_end)) =
+                find_direct_tag_in_run(&block[inner..end], "w:rPr", true)
+            {
+                let (start, end) = (inner + rpr_start, inner + rpr_end);
+                let rpr = &block[start..end];
+                if direct_rpr_fonts(rpr)
+                    .and_then(|(a, b)| extract_attribute_value(&rpr[a..b], "w:eastAsia"))
+                    .is_some_and(|name| {
+                        available_fonts
+                            .iter()
+                            .any(|font| font.eq_ignore_ascii_case(name))
+                    })
+                {
+                    return block.to_string();
+                }
+                return format!(
+                    "{}{}{}",
+                    &block[..start],
+                    build_rpr_with_east_asia(Some(rpr), fallback_font),
+                    &block[end..],
+                );
+            }
         }
-    }
-
-    // 3. Paired </w:rPr>
-    if let Some(rpr_close) = block.find("</w:rPr>") {
-        let mut out = String::with_capacity(block.len() + 64);
-        out.push_str(&block[..rpr_close]);
-        out.push_str(&format!(r#"<w:rFonts w:eastAsia="{}"/>"#, escaped_font));
-        out.push_str(&block[rpr_close..]);
-        return out;
     }
 
     if is_doc_defaults {

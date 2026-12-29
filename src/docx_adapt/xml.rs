@@ -150,72 +150,52 @@ fn extract_direct_run_text(run_inner: &str) -> String {
     out
 }
 
-/// Finds a direct child tag span `<tag_name ...>` (or `<tag_name ...>...</tag_name>`) inside
-/// `run_inner` outside comments, CDATA, and nested `<w:r>...</w:r>`.
-fn find_direct_tag_in_run(run_inner: &str, tag_name: &str, paired: bool) -> Option<(usize, usize)> {
-    let open_needle = format!("<{}", tag_name);
-    let close_needle = format!("</{}>", tag_name);
-    let mut cursor = 0;
+/// Locate a direct element without treating tags in comments or nested properties as siblings.
+pub(super) fn find_direct_tag_in_run(
+    xml: &str,
+    tag_name: &str,
+    paired: bool,
+) -> Option<(usize, usize)> {
+    use quick_xml::{events::Event, Reader};
 
-    while cursor < run_inner.len() {
-        let rel_lt = run_inner[cursor..].find('<')?;
-        let pos = cursor + rel_lt;
-        let rem = &run_inner[pos..];
-
-        if let Some(after_comment) = rem.strip_prefix("<!--") {
-            let end = after_comment.find("-->")?;
-            cursor = pos + 4 + end + 3;
-            continue;
-        }
-        if let Some(after_cdata) = rem.strip_prefix("<![CDATA[") {
-            let end = after_cdata.find("]]>")?;
-            cursor = pos + 9 + end + 3;
-            continue;
-        }
-        // Skip nested <w:r>...</w:r>
-        if rem.starts_with("<w:r") {
-            let after = pos + 4;
-            if run_inner
-                .as_bytes()
-                .get(after)
-                .is_some_and(|&b| is_tag_boundary(b))
-            {
-                if let Some(gt_rel) = find_tag_closing_bracket(&run_inner[after..]) {
-                    let abs_gt = after + gt_rel;
-                    if run_inner[pos..=abs_gt].trim_end().ends_with("/>") {
-                        cursor = abs_gt + 1;
-                        continue;
+    let mut reader = Reader::from_str(xml);
+    let mut depth = 0usize;
+    let mut matched = None;
+    loop {
+        let start = reader.buffer_position() as usize;
+        let event = reader.read_event().ok()?;
+        let end = reader.buffer_position() as usize;
+        match event {
+            Event::Start(tag) => {
+                if depth == 0 && tag.name().as_ref() == tag_name.as_bytes() {
+                    if !paired {
+                        return Some((start, end));
                     }
-                    if let Some((_, nested_end)) = find_matching_run_end(run_inner, abs_gt + 1) {
-                        cursor = nested_end;
-                        continue;
+                    matched = Some(start);
+                }
+                depth += 1;
+            }
+            Event::Empty(tag) if depth == 0 && tag.name().as_ref() == tag_name.as_bytes() => {
+                return Some((start, end));
+            }
+            Event::End(_) => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    if let Some(start) = matched {
+                        return Some((start, end));
                     }
                 }
-                return None;
             }
+            Event::Eof => return None,
+            _ => {}
         }
-
-        if rem.starts_with(&open_needle) {
-            let after = pos + open_needle.len();
-            if run_inner
-                .as_bytes()
-                .get(after)
-                .is_some_and(|&b| is_tag_boundary(b))
-            {
-                let gt_rel = find_tag_closing_bracket(&run_inner[after..])?;
-                let abs_gt = after + gt_rel;
-                if !paired || run_inner[pos..=abs_gt].trim_end().ends_with("/>") {
-                    return Some((pos, abs_gt + 1));
-                }
-                let close_rel = run_inner[abs_gt + 1..].find(&close_needle)?;
-                return Some((pos, abs_gt + 1 + close_rel + close_needle.len()));
-            }
-        }
-
-        cursor = pos + 1;
     }
+}
 
-    None
+pub(super) fn direct_rpr_fonts(rpr: &str) -> Option<(usize, usize)> {
+    let body = find_tag_closing_bracket(rpr)? + 1;
+    let (start, end) = find_direct_tag_in_run(&rpr[body..], "w:rFonts", false)?;
+    Some((body + start, body + end))
 }
 
 /// Checks whether the run's own `<w:rFonts>` already declares a `w:eastAsia` font
@@ -224,7 +204,7 @@ fn run_has_available_east_asia_font(run_inner: &str, available_fonts: &[String])
     let rfonts_slice =
         if let Some((rpr_s, rpr_e)) = find_direct_tag_in_run(run_inner, "w:rPr", true) {
             let rpr = &run_inner[rpr_s..rpr_e];
-            find_direct_tag_in_run(rpr, "w:rFonts", false).map(|(s, e)| &rpr[s..e])
+            direct_rpr_fonts(rpr).map(|(s, e)| &rpr[s..e])
         } else {
             find_direct_tag_in_run(run_inner, "w:rFonts", false).map(|(s, e)| &run_inner[s..e])
         };
@@ -241,7 +221,7 @@ fn run_has_available_east_asia_font(run_inner: &str, available_fonts: &[String])
 
 /// Builds or updates a `<w:rPr>...</w:rPr>` block with `w:eastAsia` set to `fallback_font`
 /// and any `w:eastAsiaTheme` attribute removed.
-fn build_rpr_with_east_asia(rpr_opt: Option<&str>, fallback_font: &str) -> String {
+pub(super) fn build_rpr_with_east_asia(rpr_opt: Option<&str>, fallback_font: &str) -> String {
     let escaped_font = escape_xml_attr(fallback_font);
     let Some(rpr) = rpr_opt else {
         return format!(
@@ -250,7 +230,7 @@ fn build_rpr_with_east_asia(rpr_opt: Option<&str>, fallback_font: &str) -> Strin
         );
     };
 
-    if let Some((rf_s, rf_e)) = find_direct_tag_in_run(rpr, "w:rFonts", false) {
+    if let Some((rf_s, rf_e)) = direct_rpr_fonts(rpr) {
         let rf_tag = &rpr[rf_s..rf_e];
         let cleaned = remove_attribute(rf_tag, "w:eastAsiaTheme");
         let updated = update_or_insert_attribute(&cleaned, "w:eastAsia", fallback_font);
@@ -269,7 +249,8 @@ fn build_rpr_with_east_asia(rpr_opt: Option<&str>, fallback_font: &str) -> Strin
         );
     }
 
-    if let Some(rpr_end) = rpr.rfind("</w:rPr>") {
+    if let Some(open_end) = find_tag_closing_bracket(rpr) {
+        let rpr_end = open_end + 1;
         let mut out = String::with_capacity(rpr.len() + 64);
         out.push_str(&rpr[..rpr_end]);
         out.push_str(&format!(r#"<w:rFonts w:eastAsia="{}"/>"#, escaped_font));

@@ -556,7 +556,7 @@ fn render_arc(
     content.stroke();
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "upstream-test-fixtures"))]
 mod tests {
     use super::*;
     use crate::model::Block;

@@ -1512,5 +1512,5 @@ fn class_of(ch: char) -> Class {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "upstream-test-fixtures"))]
 mod tests;

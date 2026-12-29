@@ -236,6 +236,34 @@ fn test_mixed_script_run_splitting_across_fallback_chain() {
 }
 
 #[test]
+fn test_run_font_adaptation_preserves_revision_properties() {
+    let revision =
+        r#"<w:rPrChange w:id="1"><w:rPr><w:rFonts w:eastAsia="Previous"/></w:rPr></w:rPrChange>"#;
+    let xml = format!("<w:r><w:rPr>{revision}</w:rPr><w:t>中文</w:t></w:r>");
+
+    let adapted = adapt_run_xml(&xml, "Current", &["Previous".into()]);
+    assert_eq!(
+        adapted,
+        format!(
+            r#"<w:r><w:rPr><w:rFonts w:eastAsia="Current"/>{revision}</w:rPr><w:t>中文</w:t></w:r>"#
+        )
+    );
+}
+
+#[test]
+fn test_style_font_adaptation_targets_only_direct_run_properties() {
+    let nested = r#"<w:pPr><w:rPr><w:rFonts w:eastAsia="Nested"/></w:rPr></w:pPr>"#;
+    let xml = format!(
+        r#"<w:styles><w:style w:type="paragraph" w:styleId="Normal">{nested}<w:rPr><w:b/></w:rPr></w:style></w:styles>"#
+    );
+
+    let adapted = adapt_styles_xml(&xml, "Current", &["Nested".into()]);
+    assert!(adapted.contains(&format!(
+        r#"{nested}<w:rPr><w:rFonts w:eastAsia="Current"/><w:b/></w:rPr>"#
+    )));
+}
+
+#[test]
 fn test_east_asia_theme_stripped_on_run_injection() {
     let run = r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:eastAsiaTheme="minorEastAsia"/></w:rPr><w:t>中文</w:t></w:r>"#;
     let adapted = adapt_run_xml(run, "SimSun", &[]);

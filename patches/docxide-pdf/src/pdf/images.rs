@@ -121,11 +121,15 @@ fn apply_lum(samples: &mut [u8], bright: f32, contrast: f32) {
 /// those cases by decoding with EXPAND+ALPHA transformations.
 fn decode_png_raw(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
+    );
+    let header = decoder.read_header_info().ok()?;
+    if !crate::raster_limits::valid_raster_size(header.width, header.height) {
+        return None;
+    }
     let mut reader = decoder.read_info().ok()?;
-    let buf_size = reader
-        .output_buffer_size()
-        .unwrap_or(reader.info().raw_bytes());
+    let buf_size = reader.output_buffer_size()?;
     let mut buf = vec![0u8; buf_size];
     let info = reader.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width, info.height);
@@ -275,7 +279,10 @@ fn embed_single_image(
     alloc: &mut impl FnMut() -> Ref,
     fonts: &HashMap<String, FontEntry>,
 ) -> String {
-    let Some(src_rect) = img.src_rect else {
+    let Some(src_rect) = img
+        .src_rect
+        .filter(|&[l, t, r, b]| (1.0 - l - r) > 0.0 && (1.0 - t - b) > 0.0)
+    else {
         let xobj_ref = embed_image_xobject(
             img,
             (img.display_width, img.display_height),
@@ -326,12 +333,17 @@ fn embed_image_xobject(
         display_height,
     );
 
+    let soft_edge_mask = |w: u32, h: u32| {
+        let se = img.soft_edge.as_ref()?;
+        if !display_width.is_finite() || display_width <= 0.0 {
+            return None;
+        }
+        super::color::generate_soft_edge_mask(w, h, se.radius * w as f32 / display_width)
+    };
     // Helper: create soft-edge SMask for a given pixel size
     let make_soft_edge_smask =
         |w: u32, h: u32, pdf: &mut Pdf, alloc: &mut dyn FnMut() -> Ref| -> Option<Ref> {
-            let se = img.soft_edge.as_ref()?;
-            let radius_px = se.radius * w as f32 / display_width;
-            let mask_data = super::color::generate_soft_edge_mask(w, h, radius_px);
+            let mask_data = soft_edge_mask(w, h)?;
             let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&mask_data, 6);
             let mask_ref = alloc();
             write_gray_mask_xobject(pdf, mask_ref, &compressed, w, h, true);
@@ -346,12 +358,9 @@ fn embed_image_xobject(
             // even when no resize is needed; `target` only decides the size.
             // A decode failure falls through to embedding the original bytes.
             {
-                let cursor = std::io::Cursor::new(img.data.as_slice());
-                let reader = image::ImageReader::with_format(
-                    std::io::BufReader::new(cursor),
-                    image::ImageFormat::Jpeg,
-                );
-                if let Ok(decoded) = reader.decode() {
+                if let Ok(decoded) =
+                    crate::raster_limits::decode_raster(&img.data, image::ImageFormat::Jpeg)
+                {
                     let resized = match target {
                         Some((tw, th)) => resize_lanczos3(&decoded, tw, th),
                         None => decoded,
@@ -403,9 +412,7 @@ fn embed_image_xobject(
                 ImageFormat::Bmp => image::ImageFormat::Bmp,
                 _ => image::ImageFormat::Png,
             };
-            let cursor = std::io::Cursor::new(img.data.as_slice());
-            let reader = image::ImageReader::with_format(std::io::BufReader::new(cursor), img_fmt);
-            let decoded = match reader.decode() {
+            let decoded = match crate::raster_limits::decode_raster(&img.data, img_fmt) {
                 Ok(d) => d,
                 Err(_) => {
                     // Fallback: use png crate directly for PNGs the image
@@ -450,9 +457,7 @@ fn embed_image_xobject(
             }
 
             // Apply soft-edge mask: multiply with existing alpha or create new alpha
-            if let Some(se) = img.soft_edge.as_ref() {
-                let radius_px = se.radius * w as f32 / display_width;
-                let se_mask = super::color::generate_soft_edge_mask(w, h, radius_px);
+            if let Some(se_mask) = soft_edge_mask(w, h) {
                 if let Some(alpha) = &mut alpha_data {
                     for (a, &se) in alpha.iter_mut().zip(se_mask.iter()) {
                         *a = ((*a as u16 * se as u16) / 255) as u8;
@@ -557,8 +562,8 @@ fn embed_reflection(
     // are transparent. Within the visible band, alpha goes from endA at the cutoff
     // edge to stA at the last row (which appears nearest the original image).
     let grad_h = img.pixel_height.max(1);
-    let visible_start = ((1.0 - refl.end_pos) * grad_h as f32).round() as u32;
-    let visible_span = (grad_h - visible_start).max(1);
+    let visible_start = ((1.0 - refl.end_pos.clamp(0.0, 1.0)) * grad_h as f32).round() as u32;
+    let visible_span = grad_h.saturating_sub(visible_start).max(1);
     let mut grad_data = Vec::with_capacity(grad_h as usize);
     for y in 0..grad_h {
         if y < visible_start {
@@ -596,9 +601,7 @@ fn embed_reflection(
                 ImageFormat::Bmp => image::ImageFormat::Bmp,
                 _ => image::ImageFormat::Png,
             };
-            let cursor = std::io::Cursor::new(img.data.as_slice());
-            let reader = image::ImageReader::with_format(std::io::BufReader::new(cursor), img_fmt);
-            let decoded = match reader.decode() {
+            let decoded = match crate::raster_limits::decode_raster(&img.data, img_fmt) {
                 Ok(d) => d,
                 Err(_) => return None,
             };
@@ -1073,6 +1076,7 @@ fn embed_textbox_images(
 mod tests {
     use super::{apply_lum, crop_matrix};
 
+    #[cfg(feature = "upstream-test-fixtures")]
     #[test]
     fn mixed_cell_paragraph_pictures_are_embedded_in_all_table_stories() {
         let inputs: [&[u8]; 5] = [

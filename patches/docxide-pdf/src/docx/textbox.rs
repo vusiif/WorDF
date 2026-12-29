@@ -1007,10 +1007,6 @@ mod connector_layer_tests {
         }
     }
 
-    use std::collections::HashMap;
-
-
-
     #[test]
     fn anchored_connector_preserves_behind_document_layer() {
         let theme = ThemeFonts::default();

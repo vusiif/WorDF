@@ -109,17 +109,22 @@ fn collect_dib_blits(data: &[u8]) -> Option<Vec<DibBlit<'_>>> {
 }
 
 fn dib_pixel_count(dib: &[u8]) -> Option<u64> {
+    let (width, height) = dib_dimensions(dib)?;
+    Some(u64::from(width) * u64::from(height))
+}
+
+fn dib_dimensions(dib: &[u8]) -> Option<(u32, u32)> {
     let header = u32::from_le_bytes(dib.get(0..4)?.try_into().ok()?);
     let (w, h) = if header == 12 {
-        let w = u16::from_le_bytes(dib.get(4..6)?.try_into().ok()?) as i64;
-        let h = u16::from_le_bytes(dib.get(6..8)?.try_into().ok()?) as i64;
+        let w = u16::from_le_bytes(dib.get(4..6)?.try_into().ok()?) as i32;
+        let h = u16::from_le_bytes(dib.get(6..8)?.try_into().ok()?) as i32;
         (w, h)
     } else {
-        let w = i32::from_le_bytes(dib.get(4..8)?.try_into().ok()?) as i64;
-        let h = i32::from_le_bytes(dib.get(8..12)?.try_into().ok()?) as i64;
+        let w = i32::from_le_bytes(dib.get(4..8)?.try_into().ok()?);
+        let h = i32::from_le_bytes(dib.get(8..12)?.try_into().ok()?);
         (w, h)
     };
-    Some(w.unsigned_abs() * h.unsigned_abs())
+    Some((w.unsigned_abs(), h.unsigned_abs()))
 }
 
 const META_ESCAPE: u16 = 0x0626;
@@ -156,8 +161,7 @@ pub(super) fn embedded_emf(data: &[u8]) -> Option<Vec<u8>> {
                 |o: usize| u32::from_le_bytes(rec[4 + o..8 + o].try_into().unwrap()) as usize;
             let chunk = u32_at(22);
             total = u32_at(30);
-            let start = 4 + WMFC_HEADER;
-            emf.extend_from_slice(rec.get(start..start + chunk)?);
+            emf.extend_from_slice(rec.get(4 + WMFC_HEADER..)?.get(..chunk)?);
         }
         i += size_bytes;
     }
@@ -181,13 +185,18 @@ pub(super) fn wmf_to_raster(data: &[u8]) -> Option<Vec<u8>> {
 /// several DIBs (so the whole image renders, not just the first band).
 fn composite_blits(blits: &[DibBlit]) -> Option<Vec<u8>> {
     let mut decoded: Vec<(image::RgbaImage, &DibBlit)> = Vec::new();
+    let mut decoded_pixels = 0u64;
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for b in blits {
         if b.w <= 0 || b.h <= 0 {
             continue;
         }
+        decoded_pixels = decoded_pixels.checked_add(dib_pixel_count(b.dib)?)?;
+        if decoded_pixels > crate::raster_limits::MAX_RASTER_PIXELS {
+            return None;
+        }
         let bmp = dib_to_bmp(b.dib)?;
-        let img = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+        let img = crate::raster_limits::decode_raster(&bmp, image::ImageFormat::Bmp)
             .ok()?
             .to_rgba8();
         min_x = min_x.min(b.x);
@@ -248,21 +257,26 @@ fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     if info_len > dib.len() {
         return None;
     }
-    Some(bmp_from_parts(&dib[..info_len], &dib[info_len..]))
+    bmp_from_parts(&dib[..info_len], &dib[info_len..])
 }
 
 /// Prepend a BITMAPFILEHEADER to a DIB given as its BITMAPINFO (header + colour
 /// table) and pixel bits. Shared with the EMF EMR_STRETCHDIBITS path.
-pub(super) fn bmp_from_parts(info: &[u8], bits: &[u8]) -> Vec<u8> {
-    let pixel_off = 14 + info.len();
-    let mut bmp = Vec::with_capacity(pixel_off + bits.len());
+pub(super) fn bmp_from_parts(info: &[u8], bits: &[u8]) -> Option<Vec<u8>> {
+    let (width, height) = dib_dimensions(info)?;
+    if !crate::raster_limits::valid_raster_size(width, height) {
+        return None;
+    }
+    let pixel_off = 14usize.checked_add(info.len())?;
+    let size = u32::try_from(pixel_off.checked_add(bits.len())?).ok()?;
+    let mut bmp = Vec::with_capacity(size as usize);
     bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&((pixel_off + bits.len()) as u32).to_le_bytes());
+    bmp.extend_from_slice(&size.to_le_bytes());
     bmp.extend_from_slice(&[0u8; 4]); // reserved1 + reserved2
     bmp.extend_from_slice(&(pixel_off as u32).to_le_bytes());
     bmp.extend_from_slice(info);
     bmp.extend_from_slice(bits);
-    bmp
+    Some(bmp)
 }
 
 #[cfg(test)]

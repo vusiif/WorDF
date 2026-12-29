@@ -49,6 +49,8 @@ cli = [
     "env_logger",
 ]
 default = ["cli"]
+# Upstream DOCX and font fixtures are not included in the vendored source package.
+upstream-test-fixtures = []
 
 [lib]
 name = "docxide_pdf"
@@ -110,30 +112,3 @@ version = "0.1.5"
 version = "9.9"
 default-features = false
 features = ["deflate"]
-
-[dev-dependencies.env_logger]
-version = "0.11"
-
-[dev-dependencies.image]
-version = "0.25"
-features = ["png"]
-default-features = false
-
-[dev-dependencies.rayon]
-version = "1"
-
-[dev-dependencies.serde]
-version = "1"
-features = ["derive"]
-
-[dev-dependencies.serde_json]
-version = "1"
-
-[dev-dependencies.sha2]
-version = "0.10"
-
-[profile.dev.package."*"]
-opt-level = 2
-
-[profile.test]
-opt-level = 2

@@ -93,6 +93,17 @@ fn test_batch_memory_budget_cli() {
     assert_eq!(timings.matches("Batch document timings").count(), 2);
     assert_eq!(timings.matches("Batch budget wait worker=").count(), 2);
     assert_eq!(timings.matches("Batch task interval index=").count(), 2);
+    let mut intervals: Vec<(f64, f64)> = timings
+        .lines()
+        .filter_map(|line| {
+            let (_, interval) = line.split_once(" start_ms=")?;
+            let (start, end) = interval.split_once(" end_ms=")?;
+            Some((start.parse().unwrap(), end.parse().unwrap()))
+        })
+        .collect();
+    assert_eq!(intervals.len(), 2);
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(intervals[0].1 <= intervals[1].0, "{timings}");
     assert!(timings.contains("core_preflight_ms=") && timings.contains("backend_ms="));
     assert!(
         timings.contains("Batch phase timing plan_ms=") && timings.contains("budget_probe_ms=")
@@ -707,18 +718,21 @@ fn test_case_14_font_path_overrides_preset_env() {
     let bin = get_bin_path();
     let dir = setup_test_sandbox("case14");
     let input = dir.join("doc.docx");
-    fs::write(&input, make_test_docx("Font env test")).unwrap();
+    fs::write(&input, make_test_docx("字体回退测试")).unwrap();
     let out_pdf = dir.join("out.pdf");
-    let dummy_font = dir.join("dummy_font.ttf");
-    fs::write(&dummy_font, b"dummy font content").unwrap();
+    let report = dir.join("report.json");
+    let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("assets/fonts/LXGWWenKaiLite-Regular.ttf");
 
     let status = Command::new(&bin)
         .arg(&input)
         .arg("-o")
         .arg(&out_pdf)
         .arg("--font-path")
-        .arg(&dummy_font)
-        .env("DOCXIDE_FONTS", "/invalid_nonexistent_font_dir_xyz")
+        .arg(&font)
+        .arg("--report-json")
+        .arg(&report)
+        .env("DOCXIDE_FONTS", dir.join("missing-font-dir"))
         .status()
         .expect("Failed to execute wordf binary");
 
@@ -727,7 +741,48 @@ fn test_case_14_font_path_overrides_preset_env() {
         Some(0),
         "CLI --font-path must override preset invalid DOCXIDE_FONTS and succeed"
     );
+    assert!(fs::read(&out_pdf).unwrap().starts_with(b"%PDF-"));
+    let report = fs::read_to_string(&report).unwrap();
+    assert!(report.contains("explicit-font-path"), "{report}");
+    assert!(report.contains("\"fallback_used\": true"), "{report}");
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(not(feature = "embedded-cjk-font"))]
+fn test_lite_analysis_reports_missing_cjk_font_before_conversion() {
+    let dir = setup_test_sandbox("lite_missing_cjk_font");
+    let input = dir.join("cjk.docx");
+    let report = dir.join("analysis.json");
+    let output = dir.join("cjk.pdf");
+    fs::write(&input, make_test_docx("中文")).unwrap();
+
+    let analysis = Command::new(get_bin_path())
+        .arg(&input)
+        .arg("--analyze")
+        .arg("--report-json")
+        .arg(&report)
+        .env_remove("DOCXIDE_FONTS")
+        .output()
+        .unwrap();
+    assert!(analysis.status.success());
+    let report = fs::read_to_string(report).unwrap();
+    assert!(report.contains("font.missing_glyphs"), "{report}");
+    assert!(
+        report.contains("Conversion requires a CJK fallback font"),
+        "{report}"
+    );
+
+    let conversion = Command::new(get_bin_path())
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .env_remove("DOCXIDE_FONTS")
+        .output()
+        .unwrap();
+    assert_eq!(conversion.status.code(), Some(3));
+    assert!(!output.exists());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1251,10 +1306,9 @@ fn test_case_27_single_file_resume_incremental() {
         .output()
         .expect("Failed initial conversion");
     assert_eq!(out1.status.code(), Some(0));
-    assert!(out_file.exists());
+    let first_pdf = fs::read(&out_file).unwrap();
 
     // Run again with --resume -> should skip without error
-    std::thread::sleep(std::time::Duration::from_millis(100));
     let out2 = Command::new(&bin)
         .arg(&in_file)
         .arg("-o")
@@ -1265,9 +1319,9 @@ fn test_case_27_single_file_resume_incremental() {
     assert_eq!(out2.status.code(), Some(0));
     let stderr_str = String::from_utf8_lossy(&out2.stderr);
     assert!(stderr_str.contains("up-to-date"));
+    assert_eq!(fs::read(&out_file).unwrap(), first_pdf);
 
     // Modify input file -> should convert and overwrite
-    std::thread::sleep(std::time::Duration::from_millis(150));
     fs::write(&in_file, make_test_docx("Single file modified")).unwrap();
 
     let out3 = Command::new(&bin)
@@ -1278,6 +1332,8 @@ fn test_case_27_single_file_resume_incremental() {
         .output()
         .expect("Failed single file resume re-conversion");
     assert_eq!(out3.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&out3.stderr).contains("up-to-date"));
+    assert_ne!(fs::read(&out_file).unwrap(), first_pdf);
 
     let _ = fs::remove_dir_all(&dir);
 }

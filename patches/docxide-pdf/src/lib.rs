@@ -7,6 +7,7 @@ mod geometry;
 mod math;
 mod model;
 mod pdf;
+mod raster_limits;
 
 pub use error::Error;
 pub use fonts::{

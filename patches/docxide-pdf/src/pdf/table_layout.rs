@@ -2187,6 +2187,7 @@ mod tests {
         assert!((widths[2] - widths[0] * 3.0).abs() < 0.01);
     }
 
+    #[cfg(feature = "upstream-test-fixtures")]
     #[test]
     fn indented_autofit_word_width_is_invariant_to_run_formatting() {
         let measure = |parts: &[&str]| {
@@ -2225,6 +2226,7 @@ mod tests {
         assert!(measure(&["abc", " def"]) < whole);
     }
 
+    #[cfg(feature = "upstream-test-fixtures")]
     #[test]
     fn nested_empty_reserved_cells_keep_explicit_grid_when_it_fits() {
         let bytes = include_bytes!("../../tests/fixtures/cases/case88/input.docx");
@@ -2243,6 +2245,7 @@ mod tests {
         assert!(squeezed.iter().sum::<f32>() <= 80.001);
     }
 
+    #[cfg(feature = "upstream-test-fixtures")]
     #[test]
     fn nested_explicit_width_uses_fixed_base_even_when_overflowing() {
         let bytes = include_bytes!("../../tests/fixtures/cases/case90/input.docx");
