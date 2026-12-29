@@ -1,6 +1,7 @@
 //! Batch admission based on estimated memory per document.
 //! License: GPL-3.0-or-later
 
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -20,6 +21,8 @@ use super::paths::BatchItemPlan;
 const MIB: u64 = 1024 * 1024;
 const WORKER_OVERHEAD: u64 = 16 * MIB;
 const IMAGE_HEADER_BYTES: u64 = 64 * 1024;
+const LOOKAHEAD: usize = 8;
+const MAX_BYPASSES: usize = 4;
 
 fn estimate_docx_memory(path: &Path) -> Option<u64> {
     if !fs::symlink_metadata(path).ok()?.is_file() {
@@ -106,6 +109,8 @@ fn estimate_docx_memory(path: &Path) -> Option<u64> {
 #[derive(Default)]
 struct ScheduleState {
     next: usize,
+    pending: VecDeque<usize>,
+    bypasses: usize,
     reserved: u64,
 }
 
@@ -148,17 +153,18 @@ impl<'a> Schedule<'a> {
 
     pub(super) fn next(&self, mut budget_wait: Option<&mut Duration>) -> Option<Slot<'_, 'a>> {
         let mut state = self.state.lock().unwrap();
-        while state.next < self.total && !self.interrupted.load(Ordering::Relaxed) {
-            let index = state.next;
-            let cost = self.costs.get(index).copied().unwrap_or_default();
-            if cost <= self.limit - state.reserved {
-                state.next += 1;
+        while !self.interrupted.load(Ordering::Relaxed) {
+            if let Some(index) = self.claim(&mut state) {
+                let cost = self.cost(index);
                 state.reserved += cost;
                 return Some(Slot {
                     schedule: self,
                     index,
                     cost,
                 });
+            }
+            if state.pending.is_empty() {
+                return None;
             }
             let started = budget_wait.as_ref().map(|_| Instant::now());
             state = self.released.wait(state).unwrap();
@@ -167,6 +173,45 @@ impl<'a> Schedule<'a> {
             }
         }
         None
+    }
+
+    fn cost(&self, index: usize) -> u64 {
+        self.costs.get(index).copied().unwrap_or_default()
+    }
+
+    fn claim(&self, state: &mut ScheduleState) -> Option<usize> {
+        let window = if self.limit == 0 { 1 } else { LOOKAHEAD + 1 };
+        while state.pending.len() < window && state.next < self.total {
+            state.pending.push_back(state.next);
+            state.next += 1;
+        }
+
+        let head_cost = self.cost(*state.pending.front()?);
+        let available = self.limit - state.reserved;
+        if head_cost <= available {
+            state.bypasses = 0;
+            return state.pending.pop_front();
+        }
+        if head_cost == self.limit || state.bypasses == MAX_BYPASSES {
+            return None;
+        }
+
+        // Exclusive jobs are barriers. Limit bypasses so a blocked head can
+        // eventually run even if smaller jobs keep fitting.
+        let offset = state
+            .pending
+            .iter()
+            .skip(1)
+            .map(|&index| self.cost(index))
+            .take_while(|&cost| cost < self.limit)
+            .position(|cost| cost <= available)?;
+        state.bypasses += 1;
+        state.pending.remove(offset + 1)
+    }
+
+    pub(super) fn into_unclaimed(self) -> impl Iterator<Item = usize> {
+        let state = self.state.into_inner().unwrap();
+        state.pending.into_iter().chain(state.next..self.total)
     }
 }
 
@@ -255,6 +300,80 @@ mod tests {
             drop(active);
             assert!(waiting.join().unwrap());
         });
-        assert_eq!(schedule.state.lock().unwrap().next, 1);
+        assert_eq!(schedule.into_unclaimed().collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn bounded_bypasses_leave_unclaimed_items_in_plan_order() {
+        let interrupted = AtomicBool::new(false);
+        let mut costs = vec![60, 80];
+        costs.extend(std::iter::repeat_n(10, LOOKAHEAD + 1));
+        let schedule = Schedule {
+            total: costs.len(),
+            limit: 100,
+            costs,
+            interrupted: &interrupted,
+            state: Mutex::default(),
+            released: Condvar::new(),
+        };
+
+        let active = schedule.next(None).unwrap();
+        {
+            let mut state = schedule.state.lock().unwrap();
+            for index in 2..2 + MAX_BYPASSES {
+                // Simulate small jobs settling before each new claim.
+                assert_eq!(schedule.claim(&mut state), Some(index));
+            }
+            assert_eq!(schedule.claim(&mut state), None);
+        }
+        drop(active);
+        let head = schedule.next(None).unwrap();
+        assert_eq!(head.index, 1);
+        assert_eq!(schedule.next(None).unwrap().index, 2 + MAX_BYPASSES);
+        drop(head);
+        let total = schedule.total;
+        assert_eq!(
+            schedule.into_unclaimed().collect::<Vec<_>>(),
+            (3 + MAX_BYPASSES..total).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn lookahead_does_not_cross_a_pending_exclusive_job() {
+        let schedule = Schedule {
+            total: 4,
+            limit: 100,
+            costs: vec![60, 80, 100, 10],
+            interrupted: &AtomicBool::new(false),
+            state: Mutex::default(),
+            released: Condvar::new(),
+        };
+        let active = schedule.next(None).unwrap();
+        assert!(schedule
+            .claim(&mut schedule.state.lock().unwrap())
+            .is_none());
+        drop(active);
+        for index in 1..4 {
+            assert_eq!(schedule.next(None).unwrap().index, index);
+        }
+    }
+
+    #[test]
+    fn cancellation_tracks_a_hole_left_by_an_out_of_order_claim() {
+        let interrupted = AtomicBool::new(false);
+        let schedule = Schedule {
+            total: 4,
+            limit: 100,
+            costs: vec![60, 80, 10, 80],
+            interrupted: &interrupted,
+            state: Mutex::default(),
+            released: Condvar::new(),
+        };
+        let active = schedule.next(None).unwrap();
+        assert_eq!(schedule.claim(&mut schedule.state.lock().unwrap()), Some(2));
+        interrupted.store(true, Ordering::Relaxed);
+        drop(active);
+        assert!(schedule.next(None).is_none());
+        assert_eq!(schedule.into_unclaimed().collect::<Vec<_>>(), [1, 3]);
     }
 }

@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Batch memory estimates account for PNG resize buffers and 16-bit decoding. Small inline PNGs can share an estimate for resize scratch within a document.
 - Batch conversions reuse parsed fallback fonts across workers. The renderer shares font bytes with the fallback chain and skips copying fonts it has already registered.
 - Lanczos3 downscaling of integer raster images reuses one intermediate row while preserving the original sampling and rounding.
+- Memory-budgeted batches can start a limited number of smaller jobs while the first queued job waits for memory.
 
 ## [2.0.0] - 2026-12-27
 

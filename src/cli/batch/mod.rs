@@ -279,14 +279,16 @@ pub fn run_batch_conversion(
 
     if let Some(ref rep_path) = config.report_json {
         let mut collected_items = items.into_inner().unwrap();
-        // The scheduler claims a contiguous prefix and all claimed work has settled.
-        collected_items.extend(plan_items[completed..].iter().map(|item| BatchItemReport {
-            input_path: item.input_path.to_string_lossy().into_owned(),
-            output_path: item.output_pdf_path.to_string_lossy().into_owned(),
-            status: "cancelled".to_owned(),
-            page_count: 0,
-            elapsed_ms: 0.0,
-            error: None,
+        collected_items.extend(schedule.into_unclaimed().map(|index| {
+            let item = &plan_items[index];
+            BatchItemReport {
+                input_path: item.input_path.to_string_lossy().into_owned(),
+                output_path: item.output_pdf_path.to_string_lossy().into_owned(),
+                status: "cancelled".to_owned(),
+                page_count: 0,
+                elapsed_ms: 0.0,
+                error: None,
+            }
         }));
         commit_batch_report(rep_path, allow_rep_overwrite, &summary, collected_items)?;
     }
