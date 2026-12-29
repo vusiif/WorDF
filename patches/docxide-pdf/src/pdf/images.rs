@@ -12,6 +12,7 @@ use crate::model::{
 };
 
 use super::image_jpeg::{encode_jpeg, encode_smaller_jpeg};
+use super::image_pixels::prepare_pixels;
 use super::image_resize::resize_lanczos3;
 
 /// Per-image effect XObject names (shadow, glow, inner shadow, reflection).
@@ -435,61 +436,42 @@ fn embed_image_xobject(
                     tw,
                     th
                 );
-                resize_lanczos3(&decoded, tw, th)
+                let resized = resize_lanczos3(&decoded, tw, th);
+                drop(decoded);
+                resized
             } else {
                 decoded
             };
 
-            let rgba: image::RgbaImage = decoded.to_rgba8();
-            let (w, h) = (rgba.width(), rgba.height());
-            let pixel_count = (w * h) as usize;
-
-            // Single pass: split RGBA into RGB + alpha, detect transparency
-            let mut rgb_data = Vec::with_capacity(pixel_count * 3);
-            let mut alpha_data = Vec::with_capacity(pixel_count);
-            let mut has_alpha = false;
-            for p in rgba.pixels() {
-                rgb_data.push(p.0[0]);
-                rgb_data.push(p.0[1]);
-                rgb_data.push(p.0[2]);
-                let a = p.0[3];
-                alpha_data.push(a);
-                if a < 255 {
-                    has_alpha = true;
-                }
-            }
+            let (mut rgb, mut alpha_data) = prepare_pixels(decoded);
+            let (w, h) = rgb.dimensions();
             if let Some((bright, contrast)) = img.lum {
-                apply_lum(&mut rgb_data, bright, contrast);
+                apply_lum(&mut rgb, bright, contrast);
             }
 
             // Apply soft-edge mask: multiply with existing alpha or create new alpha
             if let Some(se) = img.soft_edge.as_ref() {
                 let radius_px = se.radius * w as f32 / display_width;
                 let se_mask = super::color::generate_soft_edge_mask(w, h, radius_px);
-                if has_alpha {
-                    for (a, &se) in alpha_data.iter_mut().zip(se_mask.iter()) {
+                if let Some(alpha) = &mut alpha_data {
+                    for (a, &se) in alpha.iter_mut().zip(se_mask.iter()) {
                         *a = ((*a as u16 * se as u16) / 255) as u8;
                     }
                 } else {
-                    alpha_data = se_mask;
-                    has_alpha = true;
+                    alpha_data = Some(se_mask);
                 }
             }
 
-            let smask_ref = if has_alpha {
-                let compressed_alpha = miniz_oxide::deflate::compress_to_vec_zlib(&alpha_data, 6);
+            let smask_ref = alpha_data.map(|alpha| {
+                let compressed_alpha = miniz_oxide::deflate::compress_to_vec_zlib(&alpha, 6);
                 let mask_ref = alloc();
                 // Alpha mask: no interpolate (matches Word's output on case12).
                 write_gray_mask_xobject(pdf, mask_ref, &compressed_alpha, w, h, false);
-                Some(mask_ref)
-            } else {
-                None
-            };
+                mask_ref
+            });
 
             // Prefer JPEG only if it is strictly smaller than the Flate stream.
-            let compressed_rgb = miniz_oxide::deflate::compress_to_vec_zlib(&rgb_data, 6);
-            let rgb = image::RgbImage::from_raw(w, h, rgb_data)
-                .expect("RGB data size matches dimensions");
+            let compressed_rgb = miniz_oxide::deflate::compress_to_vec_zlib(rgb.as_raw(), 6);
             let (filter, data) =
                 if let Some(jpeg_buf) = encode_smaller_jpeg(&rgb, compressed_rgb.len()) {
                     (Filter::DctDecode, jpeg_buf)

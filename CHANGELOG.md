@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Memory-budgeted batches can start a limited number of smaller jobs while the first queued job waits for memory.
 - Batch memory estimates account for the smaller Lanczos workspace when a document contains one strongly downscaled inline PNG with a supported pixel format.
 - Raster image embedding stops encoding a JPEG candidate once it reaches the size of the competing Flate stream.
+- Raster image embedding reuses decoded pixel storage and allocates an alpha mask only when needed.
 
 ## [2.0.0] - 2026-12-27
 
