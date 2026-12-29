@@ -18,11 +18,13 @@ pub(super) struct Png {
     height: u64,
     depth: u8,
     row_decode_bytes_per_pixel: Option<u64>,
+    opaque_rgb8: bool,
 }
 
 impl Png {
     pub(super) fn from_header(width: u64, height: u64, prefix: &[u8]) -> Option<Self> {
-        let row_decode_bytes_per_pixel = match prefix.get(24..29) {
+        let pixel_format = prefix.get(24..29);
+        let row_decode_bytes_per_pixel = match pixel_format {
             Some([8, 2 | 6, 0, 0, 0]) => Some(4),
             Some([16, 2, 0, 0, 0]) if opaque_before_image_data(prefix) => Some(6),
             _ => None,
@@ -32,13 +34,15 @@ impl Png {
             height,
             depth: *prefix.get(24)?,
             row_decode_bytes_per_pixel,
+            opaque_rgb8: matches!(pixel_format, Some([8, 2, 0, 0, 0]))
+                && opaque_before_image_data(prefix),
         })
     }
 }
 
 fn opaque_before_image_data(prefix: &[u8]) -> bool {
-    // A 16-bit RGB PNG with tRNS can decode to four channels. Only use the
-    // three-channel estimate if the bounded probe reaches IDAT first.
+    // An RGB PNG with tRNS can decode to four channels. Check the bounded
+    // prefix up to the first IDAT before claiming it is opaque.
     let Some(mut chunks) = prefix.get(33..) else {
         return false;
     };
@@ -60,6 +64,8 @@ fn opaque_before_image_data(prefix: &[u8]) -> bool {
 pub(super) struct DrawingExtents {
     width: u64,
     height: u64,
+    min_width: u64,
+    min_height: u64,
     inline_count: usize,
     extent_count: usize,
     allow_shared_scratch: bool,
@@ -80,6 +86,8 @@ impl DrawingExtents {
         Self {
             width: 0,
             height: 0,
+            min_width: u64::MAX,
+            min_height: u64::MAX,
             inline_count: 0,
             extent_count: 0,
             allow_shared_scratch: true,
@@ -143,6 +151,8 @@ impl DrawingExtents {
                     ) {
                         self.width = self.width.max(width);
                         self.height = self.height.max(height);
+                        self.min_width = self.min_width.min(width);
+                        self.min_height = self.min_height.min(height);
                         self.extent_count += 1;
                     } else {
                         self.allow_shared_scratch = false;
@@ -167,8 +177,12 @@ impl DrawingExtents {
     }
 
     pub(super) fn png_bytes(&self, images: &[Png], other_image_bytes: u64) -> u64 {
-        if let (0, [png]) = (other_image_bytes, images) {
-            if let Some(bytes) = self.row_scaled_png_bytes(png) {
+        if other_image_bytes == 0 {
+            let calibrated = match images {
+                [png] => self.row_scaled_png_bytes(png),
+                _ => self.unscaled_rgb_png_bytes(images),
+            };
+            if let Some(bytes) = calibrated {
                 return bytes;
             }
         }
@@ -212,17 +226,46 @@ impl DrawingExtents {
         other_image_bytes + retained + scratch_peak
     }
 
+    fn all_plain_inline_pictures(&self, count: usize) -> bool {
+        count > 0
+            && self.allow_shared_scratch
+            && self.plain_inline
+            && self.inline_count == count
+            && self.extent_count == count
+            && self.direct_inline_extents == count
+            && self.inline_pictures == count
+            && self.blips == count
+    }
+
+    fn unscaled_rgb_png_bytes(&self, images: &[Png]) -> Option<u64> {
+        if !self.all_plain_inline_pictures(images.len()) {
+            return None;
+        }
+        let mut total = 0;
+        let mut largest = 0;
+        for png in images {
+            // Without matching relationships, the smallest display extent must
+            // safely contain every source. Leave a pixel of rounding margin.
+            if !png.opaque_rgb8 || self.min_width <= png.width || self.min_height <= png.height {
+                return None;
+            }
+            let pixels = png.width * png.height;
+            total += pixels;
+            largest = largest.max(pixels);
+        }
+        // Pixel preparation and encoding finish for each image before the
+        // next one starts. Allow eight bytes per active pixel for decoded
+        // pixels and codec buffers and four per earlier pixel for retained PDF
+        // streams and allocation slack. An inline drawing can reuse the largest
+        // image, so use that size for every picture unless the old estimate is lower.
+        Some((4 * largest * (images.len() as u64 + 1)).min(8 * total))
+    }
+
     fn row_scaled_png_bytes(&self, png: &Png) -> Option<u64> {
         let decode = png.row_decode_bytes_per_pixel?;
         // Use the smaller estimate only for a single fully inspected picture
         // whose inline extent guarantees downscaling in both dimensions.
-        if !self.allow_shared_scratch
-            || !self.plain_inline
-            || self.inline_count != 1
-            || self.extent_count != 1
-            || self.direct_inline_extents != 1
-            || self.inline_pictures != 1
-            || self.blips != 1
+        if !self.all_plain_inline_pictures(1)
             || !(5..=png.width / 2).contains(&self.width)
             || !(5..=png.height / 2).contains(&self.height)
         {
@@ -262,6 +305,50 @@ mod tests {
             let png = Png::from_header(3600, 2600, prefix).unwrap();
             assert_eq!(png.row_decode_bytes_per_pixel, bytes);
         }
+        opaque[24] = 8;
+        transparent[24] = 8;
+        assert!(Png::from_header(3600, 2600, &opaque).unwrap().opaque_rgb8);
+        assert!(
+            !Png::from_header(3600, 2600, &transparent)
+                .unwrap()
+                .opaque_rgb8
+        );
+    }
+
+    #[test]
+    fn plain_unscaled_pngs_share_the_largest_workspace() {
+        let picture = format!(
+            "<wp:inline xmlns:wp=\"{}\" xmlns:a=\"{}\" xmlns:pic=\"{}\">
+                <wp:extent cx=\"16459200\" cy=\"11887200\"/>
+                <a:graphicData uri=\"{}\"><pic:pic><a:blip/></pic:pic></a:graphicData>
+            </wp:inline>",
+            std::str::from_utf8(DRAWING_NS).unwrap(),
+            std::str::from_utf8(ART_NS).unwrap(),
+            std::str::from_utf8(PICTURE_NS).unwrap(),
+            std::str::from_utf8(PICTURE_NS).unwrap(),
+        );
+        let mut header = vec![0; 33];
+        header[24..29].copy_from_slice(&[8, 2, 0, 0, 0]);
+        header.extend(b"\0\0\0\0IDAT");
+        let images = [
+            Png::from_header(2800, 1900, &header).unwrap(),
+            Png::from_header(2200, 1700, &header).unwrap(),
+        ];
+        let mut extents = DrawingExtents::new();
+        extents.observe_xml(format!("<root>{picture}{picture}</root>").as_bytes(), true);
+        assert_eq!(extents.png_bytes(&images, 0), 12 * 2800 * 1900);
+
+        let narrow = picture.replace("16459200", "4572000");
+        let cropped = picture.replace("<a:blip/>", "<a:blip/><a:srcRect l=\"50000\"/>");
+        for second in [&narrow, &cropped] {
+            let mut guarded = DrawingExtents::new();
+            guarded.observe_xml(format!("<root>{picture}{second}</root>").as_bytes(), true);
+            assert!(guarded.png_bytes(&images, 0) > extents.png_bytes(&images, 0));
+        }
+        let mut transparent = images;
+        transparent[1].opaque_rgb8 = false;
+        assert!(extents.png_bytes(&transparent, 0) > extents.png_bytes(&images, 0));
+        assert!(extents.png_bytes(&images, 1) > extents.png_bytes(&images, 0));
     }
 
     #[test]
@@ -281,6 +368,7 @@ mod tests {
             height: 2600,
             depth: 16,
             row_decode_bytes_per_pixel: Some(6),
+            opaque_rgb8: false,
         };
         let estimate = |xml: &str, complete| {
             let mut extents = DrawingExtents::new();
@@ -310,12 +398,14 @@ mod tests {
                 height: 1900,
                 depth: 8,
                 row_decode_bytes_per_pixel: Some(4),
+                opaque_rgb8: true,
             },
             Png {
                 width: 2200,
                 height: 1700,
                 depth: 8,
                 row_decode_bytes_per_pixel: Some(4),
+                opaque_rgb8: true,
             },
         ];
         let drawing_namespace = std::str::from_utf8(DRAWING_NS).unwrap();
