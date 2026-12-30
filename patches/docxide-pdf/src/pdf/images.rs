@@ -1,4 +1,5 @@
-// Modified by WorDF: reuse Lanczos3 scratch storage when embedding downscaled raster images.
+// Modified by WorDF: reuse Lanczos3 scratch and PNG pixel buffers, stop oversized
+// JPEG candidates early, and bound raster decoding and image effect calculations.
 
 use std::collections::HashMap;
 

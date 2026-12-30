@@ -114,10 +114,10 @@ wordf --version
 - `--max-memory <MiB>`: Optional batch scheduling budget in MiB. WorDF estimates DOCX memory from package size, uncompressed parts, and image dimensions. The estimate includes PNG decoding and resize buffers when it can read display sizes. A document that exceeds the budget or cannot be estimated, such as a legacy DOC or encrypted DOCX, runs alone. Actual process memory can exceed the estimate.
 - `-q, --quiet`: Suppress all diagnostic warnings on stderr.
 - `-v, --verbose`: Print detailed phase timings, font policy, and progress diagnostics to stderr.
-
-For batch conversions, verbose timings show wall time for planning and budget estimation, budget wait time per worker, task start and end times, and input preparation, core preflight, conversion backend, and output time for each successful document. Worker and document timings can overlap. Use `worker_wall_ms` for the wall time spent executing the batch plan.
 - `-h, --help`: Display help and exit (written to `stdout`).
 - `-V, --version`: Display version information and exit (written to `stdout`).
+
+For batch conversions, verbose timings show wall time for planning and budget estimation, budget wait time per worker, task start and end times, and input preparation, core preflight, conversion backend, and output time for each successful document. Worker and document timings can overlap. Use `worker_wall_ms` for the wall time spent executing the batch plan.
 
 ### Standard Streams Contract
 - During normal file conversion, **`stdout` remains completely empty (0 bytes written)**.
@@ -169,6 +169,7 @@ WorDF enforces defensive bounds against denial-of-service and malicious inputs:
 - **Image Resolution**: Maximum 8,192 px per side, maximum 67,108,864 total pixels (64 Mpx).
 - **DOC CFB Streams**: Maximum 1,000 streams.
 - **DOC WordDocument Stream**: Maximum 64 MiB.
+- **CLI Custom Font Discovery**: Up to 64 MiB per font and 256 MiB across configured font files.
 
 ---
 
@@ -188,13 +189,13 @@ When converting documents with East Asian / CJK text, font resolution follows a 
 1. **Explicit Parameter (Highest Priority)**:
    - CLI: `--font-path <path>` (file or directory).
    - Core API: `ConversionOptions::fallback_font_name` and `fallback_font_bytes`.
-   - Unconditionally overrides both environment variables and the embedded default font.
+   - Explicit CLI font paths take precedence over `DOCXIDE_FONTS`. The API can infer a custom font's family name from its bytes.
 2. **Environment Variable**:
    - `DOCXIDE_FONTS`: Process-level path pointing to directories or font files.
    - Used when no explicit CLI `--font-path` is provided.
 3. **Embedded Default Font (Fallback)**:
    - Built-in `LXGW WenKai Lite` in memory.
-   - Active automatically when neither explicit parameters nor `DOCXIDE_FONTS` are specified, guaranteeing 100% offline self-contained conversion in bare container or server environments.
+   - Full builds use this fallback when no usable custom fallback is discovered, including when `DOCXIDE_FONTS` is set but supplies no usable fallback. Lite builds omit it.
 
 The renderer shares registered custom fonts within a process. If distinct fonts register the same family alias, the first registered font keeps that alias. Use distinct aliases or separate processes when conversions require different fonts with the same family name.
 
