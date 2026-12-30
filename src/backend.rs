@@ -46,6 +46,7 @@ pub(crate) fn convert_doc_with_fonts(
         kind: ConversionErrorKind::BackendFailure,
         message: format!("rwml DOCX bridge export error: {:?}", e),
     })?;
+    crate::format::validate_docx_package(&docx_bytes)?;
 
     let metadata = (!merged_meta.is_empty()).then_some(&merged_meta);
     let mut output = convert_docx_with_fonts(&docx_bytes, options, metadata, fonts)?;
