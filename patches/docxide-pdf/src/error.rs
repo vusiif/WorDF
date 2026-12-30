@@ -6,6 +6,8 @@ pub enum Error {
     Zip(zip::result::ZipError),
     Xml(roxmltree::Error),
     Pdf(String),
+    /// The requested page selection is invalid for the rendered document.
+    InvalidPageFilter(String),
     Io(std::io::Error),
     RenamedEnvVar(String),
     /// Characters the caller requires that no available font can draw.
@@ -18,7 +20,7 @@ impl fmt::Display for Error {
             Error::InvalidDocx(reason) => write!(f, "not a valid DOCX file: {reason}"),
             Error::Zip(e) => write!(f, "ZIP error: {e}"),
             Error::Xml(e) => write!(f, "XML error: {e}"),
-            Error::Pdf(e) => write!(f, "PDF error: {e}"),
+            Error::Pdf(e) | Error::InvalidPageFilter(e) => write!(f, "PDF error: {e}"),
             Error::Io(e) => write!(f, "IO error: {e}"),
             Error::MissingGlyphs(chars) => write!(f, "no available font can draw {chars:?}"),
             Error::RenamedEnvVar(old) => write!(

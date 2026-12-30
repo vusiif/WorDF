@@ -153,7 +153,11 @@ fn analyze_docx_package(
 
         let name = crate::format::docx::zip_entry_name(&file)?;
 
-        if name.starts_with("word/media/") {
+        let is_media_part = name
+            .as_bytes()
+            .get(..11)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"word/media/"));
+        if !file.is_dir() && is_media_part {
             media_count += 1;
             media_bytes = media_bytes.saturating_add(file.size());
         } else if (name.starts_with("word/header") || name.starts_with("word/footer"))

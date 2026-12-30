@@ -196,6 +196,8 @@ When converting documents with East Asian / CJK text, font resolution follows a 
    - Built-in `LXGW WenKai Lite` in memory.
    - Active automatically when neither explicit parameters nor `DOCXIDE_FONTS` are specified, guaranteeing 100% offline self-contained conversion in bare container or server environments.
 
+The renderer shares registered custom fonts within a process. If distinct fonts register the same family alias, the first registered font keeps that alias. Use distinct aliases or separate processes when conversions require different fonts with the same family name.
+
 ### Character Coverage & Fail-Fast Guarantee
 - **Covered Range**: China National Standard GB 2312-80 (6,763 simplified Chinese characters), General Standard Chinese Characters List (通用规范汉字表 8,105 characters), ASCII, standard punctuation, and Latin symbols.
 - **Fail-Fast Diagnostic**: WorDF pre-flights every text run against the font's Unicode CMap (Format 4 and Format 12). Characters the active font lacks are drawn with another installed font and reported as a `font.glyph_fallback` warning. If no available font has a character, WorDF halts before layout with a typed `MissingFont` error (CLI exit code 3) listing the missing characters, ensuring no characters are silently dropped.

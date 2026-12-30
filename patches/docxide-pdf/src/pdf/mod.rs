@@ -5530,18 +5530,18 @@ pub fn render_requiring_glyphs(
 
     if let Some(filter) = page_filter {
         if filter.is_empty() {
-            return Err(Error::Pdf("empty page filter requested".to_string()));
+            return Err(Error::InvalidPageFilter("empty page filter requested".to_string()));
         }
         if filter.windows(2).any(|w| w[0] >= w[1]) {
-            return Err(Error::Pdf(
+            return Err(Error::InvalidPageFilter(
                 "page filter indices out of range or duplicated".to_string(),
             ));
         }
         for &idx in filter {
             if idx >= total_pages {
-                return Err(Error::Pdf(format!(
+                return Err(Error::InvalidPageFilter(format!(
                     "requested page {} out of range (total pages: {})",
-                    idx + 1,
+                    idx.saturating_add(1),
                     total_pages
                 )));
             }

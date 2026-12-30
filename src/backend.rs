@@ -170,16 +170,10 @@ pub(crate) fn convert_docx_with_fonts(
                     .push_str("; no other available font has them either");
                 err
             }
-            docxide_pdf::Error::Pdf(ref m)
-                if m.contains("out of range")
-                    || m.contains("empty page filter")
-                    || m.contains("duplicated") =>
-            {
-                ConversionError {
-                    kind: ConversionErrorKind::PageOutOfRange,
-                    message: format!("docxide-pdf page filter error: {}", m),
-                }
-            }
+            docxide_pdf::Error::InvalidPageFilter(message) => ConversionError {
+                kind: ConversionErrorKind::PageOutOfRange,
+                message: format!("docxide-pdf page filter error: {message}"),
+            },
             other => ConversionError {
                 kind: ConversionErrorKind::BackendFailure,
                 message: format!("docxide-pdf render error: {}", other),
