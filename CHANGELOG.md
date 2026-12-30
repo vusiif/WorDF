@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0]
+
 ### Changed
 - Lite builds skip the Zstandard dependency used to compress the embedded CJK font.
+- Verbose batch output reports planning, budget wait, preflight, conversion, and delivery timings.
 - Batch memory estimates account for PNG resize buffers and 16-bit decoding. Small inline PNGs can share an estimate for resize scratch within a document.
 - Batch conversions reuse parsed fallback fonts across workers. The renderer shares font bytes with the fallback chain and skips copying fonts it has already registered.
 - Lanczos3 downscaling of integer raster images reuses one intermediate row while preserving the original sampling and rounding.
@@ -17,6 +20,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Raster image embedding stops encoding a JPEG candidate once it reaches the size of the competing Flate stream.
 - Raster image embedding reuses decoded pixel storage and allocates an alpha mask only when needed.
 - Batch memory estimates account for sequential pixel-buffer reuse when a document contains multiple plain inline RGB PNGs that render without resizing.
+- DOCX ZIP validation reuses one image probe buffer, reads dimensions from file contents, and retains more data only when needed to identify an image or its size.
+- Legacy DOC conversion validates the DOCX produced by the bridge. DOC metadata comes from the bounded root SummaryInformation stream.
+- Agile decryption reuses a single payload buffer and a stack-based IV digest while retaining the existing integrity checks.
+- Custom fallback fonts without an explicit family name use a family name read from the font, when available. Font registration merges aliases for identical font bytes.
+
+### Fixed
+- DOCX font adaptation preserves revision properties and updates the intended run or style properties. Core properties manifest updates also handle prefixed XML.
+- Batch memory estimates are more conservative for cropped or effected PNGs and for batches with unevenly sized images. The renderer bounds inner image decoding and effect calculations.
+- Page selection failures keep their typed error category. Atomic output failures retain the underlying operating-system error.
+
+### Security
+- File inputs, password files, and custom fonts use bounded regular-file reads. CLI password buffers are cleared after use, and custom font discovery has a total read budget.
+- Resume checks validate output markers and include configured font content in the fingerprint. Existing tracked PDFs are converted once on the next `--resume` run to refresh older fingerprints.
 
 ## [2.0.0] - 2026-12-27
 

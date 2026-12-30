@@ -40,12 +40,10 @@ pub enum TaskError {
     StrictRejected(Vec<Diagnostic>),
     /// Temp file creation failure (exit code).
     TempFile(i32),
-    /// I/O write failure.
+    /// I/O write or atomic output commit failure.
     IoWrite(std::io::Error),
     /// Atomic commit rename failure (exit code).
     Commit(i32),
-    /// Atomic commit rename failure with the underlying OS error.
-    CommitIo(std::io::Error),
 }
 
 impl TaskError {
@@ -53,7 +51,7 @@ impl TaskError {
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::SizeLimitExceeded(_) => 6,
-            Self::IoRead(_) | Self::IoWrite(_) | Self::CommitIo(_) => 4,
+            Self::IoRead(_) | Self::IoWrite(_) => 4,
             Self::Conversion(e) => e.kind.exit_code(),
             Self::StrictRejected(_) => 3,
             Self::TempFile(c) | Self::Commit(c) => *c,
@@ -83,7 +81,6 @@ impl std::fmt::Display for TaskError {
             Self::TempFile(c) => write!(f, "Exclusive temp file creation failed (exit code {})", c),
             Self::IoWrite(e) => write!(f, "I/O write error: {}", e),
             Self::Commit(c) => write!(f, "Atomic commit rename failed (exit code {})", c),
-            Self::CommitIo(error) => write!(f, "Atomic commit rename failed: {error}"),
         }
     }
 }
@@ -91,7 +88,7 @@ impl std::fmt::Display for TaskError {
 impl std::error::Error for TaskError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::IoRead(error) | Self::IoWrite(error) | Self::CommitIo(error) => Some(error),
+            Self::IoRead(error) | Self::IoWrite(error) => Some(error),
             Self::Conversion(error) => Some(error),
             _ => None,
         }
@@ -237,7 +234,7 @@ impl TaskExecutor {
         atomic_commit_rename(&pdf_guard.path, config.output_pdf_path, config.overwrite).map_err(
             |error| {
                 pdf_guard.cleanup();
-                TaskError::CommitIo(error)
+                TaskError::IoWrite(error)
             },
         )?;
         pdf_guard.committed = true;
@@ -294,7 +291,7 @@ mod tests {
         assert_eq!(TaskError::StrictRejected(Vec::new()).exit_code(), 3);
         assert_eq!(TaskError::TempFile(2).exit_code(), 2);
         assert_eq!(TaskError::Commit(4).exit_code(), 4);
-        let commit = TaskError::CommitIo(std::io::Error::from_raw_os_error(5));
+        let commit = TaskError::IoWrite(std::io::Error::from_raw_os_error(5));
         assert_eq!(commit.exit_code(), 4);
         let source = std::error::Error::source(&commit).unwrap();
         let error = source.downcast_ref::<std::io::Error>().unwrap();

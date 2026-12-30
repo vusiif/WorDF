@@ -42,7 +42,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $metadataJson = cargo metadata --locked --no-deps --format-version 1
           if ($LASTEXITCODE -ne 0) { throw 'Could not read the Cargo package version' }
-          $version = ($metadataJson | ConvertFrom-Json).packages[0].version
+          $packages = @(($metadataJson | ConvertFrom-Json).packages | Where-Object name -eq 'wordf')
+          if ($packages.Count -ne 1) { throw 'Expected exactly one wordf package' }
+          $version = $packages[0].version
           $checksums = Get-Content -LiteralPath dist/SHA256SUMS.txt
           if ($checksums.Count -ne 2) { throw 'Expected checksums for both package flavors' }
           $extension = if ($IsWindows) { 'zip' } else { 'tar.gz' }
@@ -67,9 +69,11 @@ jobs:
             foreach ($path in @('LICENSE', 'README.md', 'THIRD_PARTY_LICENSES/docxide-pdf-APACHE-2.0.txt')) {
               if (!(Test-Path -LiteralPath (Join-Path $target $path) -PathType Leaf)) { throw "Missing $path" }
             }
-            $fontLicense = Join-Path $target 'THIRD_PARTY_LICENSES/LXGW-WenKai-Lite-OFL-1.1.txt'
-            if ((Test-Path -LiteralPath $fontLicense -PathType Leaf) -ne ($flavor -eq 'full')) {
-              throw "Unexpected embedded font license in $($archive.Name)"
+            foreach ($path in @('LXGW-WenKai-Lite-OFL-1.1.txt', 'LXGW-WenKai-Lite-NOTICE.txt')) {
+              $fontFile = Join-Path $target "THIRD_PARTY_LICENSES/$path"
+              if ((Test-Path -LiteralPath $fontFile -PathType Leaf) -ne ($flavor -eq 'full')) {
+                throw "Unexpected presence or absence of $path in $($archive.Name)"
+              }
             }
 
             $binary = Join-Path $target $binaryName
