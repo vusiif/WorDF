@@ -239,6 +239,9 @@ pub fn adapt_docx_with_resolver_and_metadata_stats<'a>(
         message: format!("Corrupt DOCX package: {}", e),
     })?;
 
+    crate::format::docx::validate_zip_directory(&archive)?;
+    let mut seen_names = std::collections::HashSet::with_capacity(archive.len());
+
     let meta_override = metadata.filter(|m| !m.is_empty());
     let mut replaced_core = false;
     let mut saw_rels = false;
@@ -252,6 +255,7 @@ pub fn adapt_docx_with_resolver_and_metadata_stats<'a>(
     for i in 0..archive.len() {
         let mut file = open_zip_entry(&mut archive, i)?;
         let name = crate::format::docx::zip_entry_name(&file)?;
+        let lower_name = crate::format::docx::validate_zip_part_name(&name, &mut seen_names)?;
 
         if is_text_part(&name) {
             let xml_content = read_zip_entry_string_bounded(
@@ -315,7 +319,7 @@ pub fn adapt_docx_with_resolver_and_metadata_stats<'a>(
         }
 
         if let Some(meta) = meta_override {
-            if name == "docProps/core.xml" {
+            if lower_name == "docprops/core.xml" {
                 let existing = read_zip_entry_bounded(
                     &mut file,
                     &name,
@@ -333,8 +337,8 @@ pub fn adapt_docx_with_resolver_and_metadata_stats<'a>(
                 replaced_core = true;
                 continue;
             }
-            if name == "[Content_Types].xml" || name == "_rels/.rels" {
-                if name == "_rels/.rels" {
+            if matches!(lower_name.as_str(), "[content_types].xml" | "_rels/.rels") {
+                if lower_name == "_rels/.rels" {
                     saw_rels = true;
                 }
                 let data = read_zip_entry_bounded(

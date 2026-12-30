@@ -6,7 +6,7 @@ use super::xml_util::{escape_xml_attr, extract_attribute_value, find_tag_closing
 use super::xml::{build_rpr_with_east_asia, direct_rpr_fonts, find_direct_tag_in_run};
 
 pub fn is_styles_part(name: &str) -> bool {
-    name == "word/styles.xml"
+    name.eq_ignore_ascii_case("word/styles.xml")
 }
 
 fn is_tag_boundary(b: u8) -> bool {

@@ -8,12 +8,21 @@ use crate::font::count_cjk_chars;
 
 /// Determines if the given ZIP entry is a Word text-bearing XML part.
 pub fn is_text_part(name: &str) -> bool {
-    name == "word/document.xml"
-        || ((name.starts_with("word/header") || name.starts_with("word/footer"))
-            && name.ends_with(".xml"))
-        || name == "word/footnotes.xml"
-        || name == "word/endnotes.xml"
-        || name == "word/comments.xml"
+    let name = name.as_bytes();
+    [
+        b"word/document.xml".as_slice(),
+        b"word/footnotes.xml",
+        b"word/endnotes.xml",
+        b"word/comments.xml",
+    ]
+    .iter()
+    .any(|part| name.eq_ignore_ascii_case(part))
+        || (name.get(..11).is_some_and(|prefix| {
+            prefix.eq_ignore_ascii_case(b"word/header")
+                || prefix.eq_ignore_ascii_case(b"word/footer")
+        }) && name
+            .get(name.len().saturating_sub(4)..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".xml")))
 }
 
 /// Find the index of the matching '>' tag closing bracket in `slice`,

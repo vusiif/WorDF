@@ -3,7 +3,7 @@
 
 use imagesize::ImageType;
 use std::collections::HashSet;
-use std::io::{self, Cursor, Read};
+use std::io::{self, Cursor, Read, Seek};
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::{ConversionError, ConversionErrorKind};
@@ -92,26 +92,8 @@ pub(crate) fn validate_docx_zip_limits(
         message: format!("Corrupted DOCX ZIP archive: {}", e),
     })?;
 
+    validate_zip_directory(&archive)?;
     let entry_count = archive.len();
-    if entry_count > MAX_DOCX_ENTRIES {
-        return Err(ConversionError {
-            kind: ConversionErrorKind::ResourceLimit,
-            message: format!(
-                "DOCX ZIP entry count {} exceeds maximum allowed limit of {}",
-                entry_count, MAX_DOCX_ENTRIES
-            ),
-        });
-    }
-
-    // `ZipArchive` keeps only one of several identically named entries, so the
-    // per-entry check below cannot see exact duplicates.
-    if archive.has_duplicate_names() {
-        return Err(ConversionError {
-            kind: ConversionErrorKind::CorruptInput,
-            message: "Duplicate ZIP entry: package lists the same part name more than once"
-                .to_string(),
-        });
-    }
 
     let mut has_content_types = false;
     let mut has_document_xml = false;
@@ -128,22 +110,7 @@ pub(crate) fn validate_docx_zip_limits(
 
         let name = zip_entry_name(&file)?;
 
-        // Path traversal / unsafe path check (segment-based, allows benign "fig..1.png")
-        if has_illegal_zip_path(&name) {
-            return Err(ConversionError {
-                kind: ConversionErrorKind::CorruptInput,
-                message: format!("Illegal path traversal attempt in ZIP entry: '{}'", name),
-            });
-        }
-
-        // OOXML part names are case-insensitive (ASCII), so these are duplicates too
-        let lower_name = name.to_ascii_lowercase();
-        if !seen_names.insert(lower_name.clone()) {
-            return Err(ConversionError {
-                kind: ConversionErrorKind::CorruptInput,
-                message: format!("Duplicate ZIP entry (case-insensitive): '{}'", name),
-            });
-        }
+        let lower_name = validate_zip_part_name(&name, &mut seen_names)?;
 
         // Encryption check
         if name.contains("EncryptedPackage") || name.contains("EncryptionInfo") {
@@ -348,6 +315,55 @@ pub(crate) fn validate_docx_zip_limits(
     }
 
     Ok(())
+}
+
+pub(crate) fn validate_zip_directory<R: Read + Seek>(
+    archive: &ZipArchive<R>,
+) -> Result<(), ConversionError> {
+    let entry_count = archive.len();
+    if entry_count > MAX_DOCX_ENTRIES {
+        return Err(ConversionError {
+            kind: ConversionErrorKind::ResourceLimit,
+            message: format!(
+                "DOCX ZIP entry count {} exceeds maximum allowed limit of {}",
+                entry_count, MAX_DOCX_ENTRIES
+            ),
+        });
+    }
+
+    // `ZipArchive` keeps only one of several identically named entries, so the
+    // per-entry check below cannot see exact duplicates.
+    if archive.has_duplicate_names() {
+        return Err(ConversionError {
+            kind: ConversionErrorKind::CorruptInput,
+            message: "Duplicate ZIP entry: package lists the same part name more than once"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_zip_part_name(
+    name: &str,
+    seen_names: &mut HashSet<String>,
+) -> Result<String, ConversionError> {
+    // Path traversal / unsafe path check (segment-based, allows benign "fig..1.png")
+    if has_illegal_zip_path(name) {
+        return Err(ConversionError {
+            kind: ConversionErrorKind::CorruptInput,
+            message: format!("Illegal path traversal attempt in ZIP entry: '{}'", name),
+        });
+    }
+
+    // OOXML part names are case-insensitive (ASCII), so these are duplicates too
+    let lower_name = name.to_ascii_lowercase();
+    if !seen_names.insert(lower_name.clone()) {
+        return Err(ConversionError {
+            kind: ConversionErrorKind::CorruptInput,
+            message: format!("Duplicate ZIP entry (case-insensitive): '{}'", name),
+        });
+    }
+    Ok(lower_name)
 }
 
 /// An entry's name, or a `CorruptInput` error when it cannot be decoded.

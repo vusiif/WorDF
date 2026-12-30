@@ -1,10 +1,12 @@
 //! DOCX (OOXML) core.xml metadata extraction and injection.
 //! License: GPL-3.0-or-later
 
+use std::collections::HashSet;
 use std::io::{Cursor, Read, Write};
 
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
-use quick_xml::{Reader, Writer};
+use quick_xml::name::{Namespace, ResolveResult};
+use quick_xml::{NsReader, Reader, Writer};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -109,7 +111,12 @@ pub fn extract_docx_metadata(bytes: &[u8]) -> DocumentMetadata {
     };
 
     let mut core_xml = String::new();
-    if let Ok(mut file) = zip.by_name("docProps/core.xml") {
+    let core_name = zip
+        .file_names()
+        .filter_map(Result::ok)
+        .find(|name| name.eq_ignore_ascii_case("docProps/core.xml"))
+        .map(|name| name.into_owned());
+    if let Some(mut file) = core_name.and_then(|name| zip.by_name(&name).ok()) {
         let max_aux = crate::format::docx::MAX_DOCX_AUX_XML_BYTES;
         if (&mut file)
             .take(max_aux + 1)
@@ -409,101 +416,142 @@ pub fn minimal_rels_with_core() -> &'static str {
 </Relationships>\n"
 }
 
-fn choose_unused_rid(rel_xml: &str) -> String {
-    let base = "rIdCoreMeta";
-    let is_used = |cand: &str| {
-        rel_xml.contains(&format!("\"{}\"", cand)) || rel_xml.contains(&format!("'{}'", cand))
+fn append_core_manifest_entry(xml: &str, content_types: bool) -> Option<String> {
+    let (namespace, root, child, target_attr) = if content_types {
+        (
+            b"http://schemas.openxmlformats.org/package/2006/content-types".as_slice(),
+            b"Types".as_slice(),
+            "Override",
+            b"PartName".as_slice(),
+        )
+    } else {
+        (
+            b"http://schemas.openxmlformats.org/package/2006/relationships".as_slice(),
+            b"Relationships".as_slice(),
+            "Relationship",
+            b"Target".as_slice(),
+        )
     };
-    if !is_used(base) {
-        return base.to_string();
-    }
-    for idx in 1u32.. {
-        let cand = format!("{}{}", base, idx);
-        if !is_used(&cand) {
-            return cand;
-        }
-    }
-    unreachable!()
-}
-
-fn insert_before_closing_or_expand_self_closing(
-    xml: &str,
-    tag_name: &str,
-    insertion: &str,
-) -> Option<String> {
-    let close_tag = format!("</{}>", tag_name);
-    if let Some(end_pos) = xml.find(&close_tag) {
-        let mut out = String::with_capacity(xml.len() + insertion.len());
-        out.push_str(&xml[..end_pos]);
-        out.push_str(insertion);
-        out.push_str(&xml[end_pos..]);
-        return Some(out);
-    }
-
-    let open_needle = format!("<{}", tag_name);
-    let mut cursor = 0;
-    while let Some(rel) = xml[cursor..].find(&open_needle) {
-        let start = cursor + rel;
-        let after = start + open_needle.len();
-        let boundary_ok = xml
-            .as_bytes()
-            .get(after)
-            .is_some_and(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'));
-        if boundary_ok {
-            if let Some(gt_rel) =
-                crate::docx_adapt::xml_util::find_tag_closing_bracket(&xml[after..])
-            {
-                let abs_gt = after + gt_rel;
-                let tag_slice = &xml[start..=abs_gt];
-                if let Some(stripped) = tag_slice.trim_end().strip_suffix("/>") {
-                    let open_prefix = stripped.trim_end();
-                    let mut out =
-                        String::with_capacity(xml.len() + insertion.len() + close_tag.len() + 2);
-                    out.push_str(&xml[..start]);
-                    out.push_str(open_prefix);
-                    out.push_str(">\n");
-                    out.push_str(insertion);
-                    out.push_str(&close_tag);
-                    out.push_str(&xml[abs_gt + 1..]);
-                    return Some(out);
+    let mut reader = NsReader::from_str(xml);
+    let mut depth = 0usize;
+    let mut root_name = String::new();
+    let mut ids = HashSet::new();
+    let (insert_at, tail_at, expand_root) = loop {
+        let start = reader.buffer_position() as usize;
+        let decoder = reader.decoder();
+        let (resolved, event) = reader.read_resolved_event().ok()?;
+        let namespace_matches = match resolved {
+            ResolveResult::Bound(Namespace(actual)) => actual == namespace,
+            ResolveResult::Unbound => true,
+            ResolveResult::Unknown(_) => false,
+        };
+        match event {
+            Event::Start(ref element) | Event::Empty(ref element) => {
+                let opens = matches!(event, Event::Start(_));
+                if depth == 0 {
+                    if !namespace_matches || element.local_name().as_ref() != root {
+                        return None;
+                    }
+                    root_name = std::str::from_utf8(element.name().as_ref())
+                        .ok()?
+                        .to_owned();
+                    if !opens {
+                        let end = reader.buffer_position() as usize;
+                        break (end - 2, end, true);
+                    }
+                } else if depth == 1
+                    && namespace_matches
+                    && element.local_name().as_ref() == child.as_bytes()
+                {
+                    for attr in element.attributes() {
+                        let attr = attr.ok()?;
+                        if attr.key.as_ref() == target_attr || attr.key.as_ref() == b"Id" {
+                            let decoded = decoder.decode(&attr.value).ok()?;
+                            let value = quick_xml::escape::unescape(&decoded).ok()?;
+                            if attr.key.as_ref() == target_attr
+                                && value
+                                    .trim_start_matches('/')
+                                    .eq_ignore_ascii_case("docProps/core.xml")
+                            {
+                                return None;
+                            }
+                            if attr.key.as_ref() == b"Id" {
+                                ids.insert(value.into_owned());
+                            }
+                        }
+                    }
+                }
+                depth += usize::from(opens);
+            }
+            Event::End(_) => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    break (start, start, false);
                 }
             }
+            Event::Eof => return None,
+            _ => {}
         }
-        cursor = after;
-    }
+    };
+    let prefix = root_name.split_once(':').map_or("", |(prefix, _)| prefix);
+    let qualified_child = if prefix.is_empty() {
+        child.to_owned()
+    } else {
+        format!("{prefix}:{child}")
+    };
+    let entry = if content_types {
+        format!(
+            r#"<{qualified_child} PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#
+        )
+    } else {
+        let base = "rIdCoreMeta";
+        let id = std::iter::once(base.to_owned())
+            .chain((1..).map(|n| format!("{base}{n}")))
+            .find(|candidate| !ids.contains(candidate))?;
+        format!(
+            r#"<{qualified_child} Id="{id}" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#
+        )
+    };
 
-    None
+    let mut out = String::with_capacity(xml.len() + entry.len() + root_name.len() + 6);
+    out.push_str(&xml[..insert_at]);
+    if expand_root {
+        out.push('>');
+    }
+    out.push_str(&entry);
+    out.push('\n');
+    if expand_root {
+        out.push_str(&format!("</{root_name}>"));
+    }
+    out.push_str(&xml[tail_at..]);
+    Some(out)
 }
 
-/// Patch `[Content_Types].xml` or `_rels/.rels` to register `docProps/core.xml` if absent.
-/// Returns `(bytes, modified)` where `modified` is `true` only when the XML was changed.
+/// Patch the package manifest or root relationships to register the core property part.
 pub fn patch_core_manifest_entry(name: &str, data: Vec<u8>) -> (Vec<u8>, bool) {
-    if name == "[Content_Types].xml" {
-        let ct_str = String::from_utf8_lossy(&data);
-        if !ct_str.contains("docProps/core.xml") {
-            let entry = "<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>\n";
-            if let Some(updated) =
-                insert_before_closing_or_expand_self_closing(&ct_str, "Types", entry)
-            {
-                return (updated.into_bytes(), true);
-            }
-        }
-    } else if name == "_rels/.rels" {
-        let rel_str = String::from_utf8_lossy(&data);
-        if !rel_str.contains("docProps/core.xml") {
-            let rid = choose_unused_rid(&rel_str);
-            let entry = format!(
-                "<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>\n",
-                rid
-            );
-            if let Some(updated) =
-                insert_before_closing_or_expand_self_closing(&rel_str, "Relationships", &entry)
-            {
-                return (updated.into_bytes(), true);
-            }
+    let content_types = name.eq_ignore_ascii_case("[Content_Types].xml");
+    if content_types || name.eq_ignore_ascii_case("_rels/.rels") {
+        if let Some(updated) = std::str::from_utf8(&data)
+            .ok()
+            .and_then(|xml| append_core_manifest_entry(xml, content_types))
+        {
+            return (updated.into_bytes(), true);
         }
     }
     (data, false)
+}
+
+#[cfg(test)]
+#[test]
+fn core_manifest_inserts_into_prefixed_root_and_ignores_comments() {
+    let xml = br#"<p:Types xmlns:p="http://schemas.openxmlformats.org/package/2006/content-types"><!-- /docProps/core.xml </p:Types> --></p:Types>"#;
+    let (patched, changed) = patch_core_manifest_entry("[CONTENT_TYPES].XML", xml.to_vec());
+    assert!(changed);
+    let output = std::str::from_utf8(&patched).unwrap();
+    assert!(output.contains(r#"--><p:Override PartName="/docProps/core.xml""#));
+    let (again, changed) = patch_core_manifest_entry("[Content_Types].xml", patched.clone());
+    assert!(!changed);
+    assert_eq!(again, patched);
 }
 
 /// Inject or update metadata in DOCX bytes in memory.
@@ -521,6 +569,9 @@ pub fn inject_docx_metadata(
         message: format!("Corrupted DOCX zip when injecting metadata: {}", e),
     })?;
 
+    crate::format::docx::validate_zip_directory(&archive)?;
+    let mut seen_names = HashSet::with_capacity(archive.len());
+
     let mut out_buf = Cursor::new(Vec::with_capacity(docx_bytes.len() + 1024));
     let mut zip_writer = ZipWriter::new(&mut out_buf);
     let opt = SimpleFileOptions::default();
@@ -535,8 +586,9 @@ pub fn inject_docx_metadata(
             message: format!("Error reading zip entry {}: {}", i, e),
         })?;
         let name = crate::format::docx::zip_entry_name(&file)?;
+        let lower_name = crate::format::docx::validate_zip_part_name(&name, &mut seen_names)?;
 
-        if name == "docProps/core.xml" {
+        if lower_name == "docprops/core.xml" {
             let existing = crate::docx_adapt::read_zip_entry_bounded(
                 &mut file,
                 &name,
@@ -560,8 +612,8 @@ pub fn inject_docx_metadata(
             continue;
         }
 
-        if name == "[Content_Types].xml" || name == "_rels/.rels" {
-            if name == "_rels/.rels" {
+        if matches!(lower_name.as_str(), "[content_types].xml" | "_rels/.rels") {
+            if lower_name == "_rels/.rels" {
                 saw_rels = true;
             }
             let data = crate::docx_adapt::read_zip_entry_bounded(
