@@ -120,61 +120,49 @@ impl HashAlgorithm {
 
 /// AES-CBC decryption for 128-bit and 256-bit keys.
 pub fn aes_cbc_decrypt(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, &'static str> {
-    if iv.len() != 16 {
-        return Err("IV must be exactly 16 bytes");
-    }
+    let mut output = ciphertext.to_vec();
+    aes_cbc_decrypt_in_place(key, iv, &mut output)?;
+    Ok(output)
+}
+
+pub(crate) fn aes_cbc_decrypt_in_place(
+    key: &[u8],
+    iv: &[u8],
+    ciphertext: &mut [u8],
+) -> Result<(), &'static str> {
+    let iv: [u8; 16] = iv.try_into().map_err(|_| "IV must be exactly 16 bytes")?;
     if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
         return Err("Ciphertext length must be a non-zero multiple of 16 bytes");
     }
 
-    let mut output = ciphertext.to_vec();
-    let num_blocks = ciphertext.len() / 16;
-
-    if key.len() == 32 {
-        let cipher = Aes256::new_from_slice(key).map_err(|_| "Invalid 256-bit AES key")?;
-        let mut prev_block = [0u8; 16];
-        prev_block.copy_from_slice(iv);
-
-        for i in 0..num_blocks {
-            let start = i * 16;
-            let end = start + 16;
-            let mut curr_cipher = [0u8; 16];
-            curr_cipher.copy_from_slice(&ciphertext[start..end]);
-
-            #[allow(deprecated)]
-            let block = Block::from_mut_slice(&mut output[start..end]);
-            cipher.decrypt_block(block);
-
-            for j in 0..16 {
-                output[start + j] ^= prev_block[j];
-            }
-            prev_block = curr_cipher;
+    match key.len() {
+        16 => {
+            let cipher = Aes128::new_from_slice(key).map_err(|_| "Invalid 128-bit AES key")?;
+            decrypt_cbc_blocks(iv, ciphertext, |block| cipher.decrypt_block(block));
         }
-    } else if key.len() == 16 {
-        let cipher = Aes128::new_from_slice(key).map_err(|_| "Invalid 128-bit AES key")?;
-        let mut prev_block = [0u8; 16];
-        prev_block.copy_from_slice(iv);
-
-        for i in 0..num_blocks {
-            let start = i * 16;
-            let end = start + 16;
-            let mut curr_cipher = [0u8; 16];
-            curr_cipher.copy_from_slice(&ciphertext[start..end]);
-
-            #[allow(deprecated)]
-            let block = Block::from_mut_slice(&mut output[start..end]);
-            cipher.decrypt_block(block);
-
-            for j in 0..16 {
-                output[start + j] ^= prev_block[j];
-            }
-            prev_block = curr_cipher;
+        32 => {
+            let cipher = Aes256::new_from_slice(key).map_err(|_| "Invalid 256-bit AES key")?;
+            decrypt_cbc_blocks(iv, ciphertext, |block| cipher.decrypt_block(block));
         }
-    } else {
-        return Err("Key length must be 16 or 32 bytes");
+        _ => return Err("Key length must be 16 or 32 bytes"),
     }
+    Ok(())
+}
 
-    Ok(output)
+fn decrypt_cbc_blocks(
+    mut previous: [u8; 16],
+    ciphertext: &mut [u8],
+    decrypt_block: impl Fn(&mut Block),
+) {
+    for bytes in ciphertext.as_chunks_mut::<16>().0 {
+        let current = *bytes;
+        #[allow(deprecated)]
+        decrypt_block(Block::from_mut_slice(bytes));
+        for (byte, prior) in bytes.iter_mut().zip(previous) {
+            *byte ^= prior;
+        }
+        previous = current;
+    }
 }
 
 /// AES-CBC encryption for 128-bit and 256-bit keys (used for test package generation).

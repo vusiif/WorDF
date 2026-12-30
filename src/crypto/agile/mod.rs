@@ -13,7 +13,7 @@ pub use builder::{
 pub use kdf::*;
 pub use parser::MAX_SPIN_COUNT;
 
-use crate::crypto::cipher::aes_cbc_decrypt;
+use crate::crypto::cipher::{aes_cbc_decrypt, aes_cbc_decrypt_in_place};
 use crate::{ConversionError, ConversionErrorKind};
 
 pub fn decrypt_agile_package(
@@ -227,33 +227,24 @@ pub fn decrypt_agile_package(
         }
     }
 
-    let mut decrypted_payload = Vec::with_capacity(ciphertext.len());
-    let segment_size = 4096;
-    let num_segments = ciphertext.len().div_ceil(segment_size);
+    let mut decrypted_payload = ciphertext.to_vec();
     let salt_len = info.key_data.salt_value.len();
     let mut seg_hash_buf = Vec::with_capacity(salt_len + 4);
     seg_hash_buf.extend_from_slice(&info.key_data.salt_value);
     seg_hash_buf.extend_from_slice(&[0u8; 4]);
+    let mut seg_iv_hash = [0u8; 64];
 
-    for seg_idx in 0..num_segments {
-        let start = seg_idx * segment_size;
-        let end = (start + segment_size).min(ciphertext.len());
-        let seg_cipher = &ciphertext[start..end];
-        if seg_cipher.is_empty() {
-            break;
-        }
-
-        seg_hash_buf[salt_len..salt_len + 4].copy_from_slice(&(seg_idx as u32).to_le_bytes());
-        let seg_iv_hash = info.key_data.hash_algo.digest(&seg_hash_buf);
-
-        let seg_dec =
-            aes_cbc_decrypt(package_key, &seg_iv_hash[..16], seg_cipher).map_err(|e| {
-                ConversionError {
-                    kind: ConversionErrorKind::CorruptInput,
-                    message: format!("Decryption failed on package segment {}: {}", seg_idx, e),
-                }
-            })?;
-        decrypted_payload.extend_from_slice(&seg_dec);
+    for (seg_idx, segment) in decrypted_payload.chunks_mut(4096).enumerate() {
+        seg_hash_buf[salt_len..].copy_from_slice(&(seg_idx as u32).to_le_bytes());
+        info.key_data
+            .hash_algo
+            .digest_into(&seg_hash_buf, &mut seg_iv_hash);
+        aes_cbc_decrypt_in_place(package_key, &seg_iv_hash[..16], segment).map_err(|e| {
+            ConversionError {
+                kind: ConversionErrorKind::CorruptInput,
+                message: format!("Decryption failed on package segment {}: {}", seg_idx, e),
+            }
+        })?;
     }
 
     if decrypted_payload.len() < orig_size as usize {
