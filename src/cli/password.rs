@@ -25,7 +25,7 @@ impl Drop for Password {
     }
 }
 
-pub(crate) fn clear_password(password: &mut String) {
+pub(crate) fn clear_password(password: &mut str) {
     // Writing zeros keeps the buffer valid UTF-8.
     zeroize_slice(unsafe { password.as_bytes_mut() });
 }

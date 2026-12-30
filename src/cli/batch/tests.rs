@@ -195,7 +195,7 @@ fn test_batch_resume_skips_up_to_date_output() {
     let fp = crate::cli::resume::compute_conversion_fingerprint(
         b"dummy docx bytes",
         Some("docx"),
-        &config.options,
+        config.options,
         config.strict,
     );
     crate::cli::resume::write_resume_fingerprint(&pdf_path, &fp, dummy_pdf).unwrap();
