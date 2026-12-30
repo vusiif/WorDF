@@ -38,53 +38,54 @@ pub(super) fn get_default_embedded_font() -> Option<&'static (Vec<String>, &'sta
 }
 
 pub fn register_fallback_font_bytes(names: Vec<String>, bytes: Vec<u8>) {
-    register_fallback_font(extra_embedded_fonts(), names, bytes.len(), || {
-        Arc::new(bytes)
-    });
+    register_shared_fallback_font(names, &Arc::new(bytes));
 }
 
 /// Copies a borrowed fallback font only when the registry needs a new entry.
 pub fn register_fallback_font_slice(names: Vec<String>, bytes: &[u8]) {
-    register_fallback_font(extra_embedded_fonts(), names, bytes.len(), || {
+    register_fallback_font(extra_embedded_fonts(), names, bytes, || {
         Arc::new(bytes.to_vec())
     });
 }
 
 /// Shares the caller's fallback font allocation with the renderer.
 pub fn register_shared_fallback_font(names: Vec<String>, bytes: &Arc<Vec<u8>>) {
-    register_fallback_font(extra_embedded_fonts(), names, bytes.len(), || {
-        Arc::clone(bytes)
-    });
+    register_fallback_font(extra_embedded_fonts(), names, bytes, || Arc::clone(bytes));
 }
 
 fn register_fallback_font(
     store: &RwLock<Vec<ExtraEmbeddedFontRecord>>,
     names: Vec<String>,
-    byte_len: usize,
+    bytes: &[u8],
     load_bytes: impl FnOnce() -> Arc<Vec<u8>>,
 ) {
-    if names.is_empty() || byte_len == 0 {
+    if bytes.is_empty() {
         return;
     }
-    let first_norm = names[0].trim().to_lowercase();
-    if first_norm.is_empty() {
+
+    let mut normalized = HashSet::new();
+    let names: Vec<String> = names
+        .into_iter()
+        .filter(|name| !name.trim().is_empty() && normalized.insert(name.trim().to_lowercase()))
+        .collect();
+    if names.is_empty() {
         return;
     }
-    let matches_registration = |(existing_names, existing_bytes): &ExtraEmbeddedFontRecord| {
-        existing_bytes.len() == byte_len
-            && existing_names
-                .first()
-                .is_some_and(|n| n.trim().to_lowercase() == first_norm)
+    let Ok(mut guard) = store.write() else {
+        log::error!("Fallback font registry lock is poisoned");
+        return;
     };
-    if let Ok(guard) = store.read()
-        && guard.iter().any(matches_registration)
-    {
-        return;
-    }
-    if let Ok(mut guard) = store.write() {
-        if guard.iter().any(matches_registration) {
-            return;
-        }
+    if let Some((aliases, _)) = guard.iter_mut().find(|(_, data)| data.as_slice() == bytes) {
+        let mut existing: HashSet<_> = aliases
+            .iter()
+            .map(|name| name.trim().to_lowercase())
+            .collect();
+        aliases.extend(
+            names
+                .into_iter()
+                .filter(|name| existing.insert(name.trim().to_lowercase())),
+        );
+    } else {
         guard.push((names, load_bytes()));
     }
 }
@@ -94,7 +95,10 @@ pub(super) fn find_extra_embedded_font(name: &str) -> Option<Arc<Vec<u8>>> {
     if target.is_empty() {
         return None;
     }
-    let guard = extra_embedded_fonts().read().ok()?;
+    let Ok(guard) = extra_embedded_fonts().read() else {
+        log::error!("Fallback font registry lock is poisoned");
+        return None;
+    };
     guard.iter().find_map(|(names, data)| {
         names
             .iter()
@@ -105,6 +109,7 @@ pub(super) fn find_extra_embedded_font(name: &str) -> Option<Arc<Vec<u8>>> {
 
 pub(super) fn extra_embedded_font_primary_names() -> Vec<String> {
     let Ok(guard) = extra_embedded_fonts().read() else {
+        log::error!("Fallback font registry lock is poisoned");
         return Vec::new();
     };
     guard
@@ -235,15 +240,29 @@ mod tests {
         let bytes = Arc::new(vec![1, 2, 3]);
         let names = vec!["Family".to_string(), "Alias".to_string()];
 
-        register_fallback_font(&store, names.clone(), bytes.len(), || Arc::clone(&bytes));
-        register_fallback_font(&store, vec![" family ".to_string()], bytes.len(), || {
-            panic!("duplicate registration should not load font bytes")
-        });
+        register_fallback_font(&store, names.clone(), &bytes, || Arc::clone(&bytes));
+        register_fallback_font(
+            &store,
+            vec![" family ".into(), "New Alias".into()],
+            &bytes,
+            || panic!("duplicate registration should not load font bytes"),
+        );
 
         let entries = store.read().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].0, names);
+        assert_eq!(entries[0].0, ["Family", "Alias", "New Alias"]);
         assert!(Arc::ptr_eq(&entries[0].1, &bytes));
+    }
+
+    #[test]
+    fn same_family_and_length_can_register_distinct_fonts() {
+        let store = RwLock::new(Vec::new());
+        for bytes in [[1, 2, 3], [1, 2, 4]] {
+            register_fallback_font(&store, vec!["Family".into()], &bytes, || {
+                Arc::new(bytes.to_vec())
+            });
+        }
+        assert_eq!(store.read().unwrap().len(), 2);
     }
 
     #[test]
