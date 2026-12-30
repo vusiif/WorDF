@@ -2,15 +2,37 @@
 //! License: GPL-3.0-or-later
 
 use std::fmt;
-use std::fs;
 use std::io::{self, BufRead, Read};
 use std::path::PathBuf;
 
+use wordf::crypto::agile::zeroize_slice;
+use wordf::transaction::atomic::open_regular_file;
+
 pub const MAX_PASSWORD_BYTES: usize = 4096;
+
+#[derive(Clone)]
+pub(crate) struct Password(pub(crate) String);
+
+impl Password {
+    pub(crate) fn into_string(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for Password {
+    fn drop(&mut self) {
+        clear_password(&mut self.0);
+    }
+}
+
+pub(crate) fn clear_password(password: &mut String) {
+    // Writing zeros keeps the buffer valid UTF-8.
+    zeroize_slice(unsafe { password.as_bytes_mut() });
+}
 
 #[derive(Default, Clone)]
 pub struct PasswordOptions {
-    pub raw: Option<String>,
+    pub raw: Option<Password>,
     pub prompt: bool,
     pub file: Option<PathBuf>,
     pub stdin: bool,
@@ -32,7 +54,7 @@ impl fmt::Debug for PasswordOptions {
 }
 
 impl PasswordOptions {
-    pub fn validate_and_resolve(&self) -> Result<Option<String>, i32> {
+    pub fn validate_and_resolve(&mut self) -> Result<Option<Password>, i32> {
         let distinct_count = self.raw.is_some() as usize
             + self.prompt as usize
             + self.file.is_some() as usize
@@ -46,13 +68,13 @@ impl PasswordOptions {
             return Err(2);
         }
 
-        if let Some(ref p) = self.raw {
-            return Ok(Some(p.clone()));
+        if let Some(p) = self.raw.take() {
+            return Ok(Some(p));
         }
 
         if self.prompt {
             match rpassword::prompt_password("Enter decryption password: ") {
-                Ok(p) => return Ok(Some(p)),
+                Ok(p) => return Ok(Some(Password(p))),
                 Err(e) => {
                     eprintln!("Error: Failed to prompt for password: {}", e);
                     return Err(2);
@@ -61,7 +83,7 @@ impl PasswordOptions {
         }
 
         if let Some(ref file_path) = self.file {
-            let file = match fs::File::open(file_path) {
+            let file = match open_regular_file(file_path) {
                 Ok(f) => f,
                 Err(e) => {
                     eprintln!(
@@ -80,6 +102,7 @@ impl PasswordOptions {
                     "Error: Failed to read password from file {:?}: {}",
                     file_path, e
                 );
+                zeroize_slice(&mut buf);
                 return Err(2);
             }
             if buf.len() > MAX_PASSWORD_BYTES {
@@ -87,20 +110,23 @@ impl PasswordOptions {
                     "Error: Password file {:?} exceeds maximum allowed length of {} bytes.",
                     file_path, MAX_PASSWORD_BYTES
                 );
+                zeroize_slice(&mut buf);
                 return Err(2);
             }
-            let content = match String::from_utf8(buf) {
+            let mut content = match String::from_utf8(buf) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!(
                         "Error: Password file {:?} is not valid UTF-8: {}",
-                        file_path, e
+                        file_path,
+                        e.utf8_error()
                     );
+                    zeroize_slice(&mut e.into_bytes());
                     return Err(2);
                 }
             };
-            let trimmed = content.trim_end_matches(['\r', '\n']).to_string();
-            return Ok(Some(trimmed));
+            content.truncate(content.trim_end_matches(['\r', '\n']).len());
+            return Ok(Some(Password(content)));
         }
 
         if self.stdin {
@@ -118,20 +144,26 @@ impl PasswordOptions {
                             "Error: Password from stdin exceeds maximum allowed length of {} bytes.",
                             MAX_PASSWORD_BYTES
                         );
+                        zeroize_slice(&mut buf);
                         return Err(2);
                     }
-                    let line = match String::from_utf8(buf) {
+                    let mut line = match String::from_utf8(buf) {
                         Ok(s) => s,
                         Err(e) => {
-                            eprintln!("Error: Password from stdin is not valid UTF-8: {}", e);
+                            eprintln!(
+                                "Error: Password from stdin is not valid UTF-8: {}",
+                                e.utf8_error()
+                            );
+                            zeroize_slice(&mut e.into_bytes());
                             return Err(2);
                         }
                     };
-                    let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
-                    return Ok(Some(trimmed));
+                    line.truncate(line.trim_end_matches(['\r', '\n']).len());
+                    return Ok(Some(Password(line)));
                 }
                 Err(e) => {
                     eprintln!("Error: Failed to read password from stdin: {}", e);
+                    zeroize_slice(&mut buf);
                     return Err(2);
                 }
             }
@@ -139,7 +171,7 @@ impl PasswordOptions {
 
         if let Some(ref env_name) = self.env_var {
             match std::env::var(env_name) {
-                Ok(val) => return Ok(Some(val)),
+                Ok(val) => return Ok(Some(Password(val))),
                 Err(_) => {
                     eprintln!(
                         "Error: Password environment variable '{}' is not set.",
@@ -161,7 +193,7 @@ mod tests {
     #[test]
     fn test_password_options_debug_redacts_raw() {
         let opts = PasswordOptions {
-            raw: Some("SuperSecret123!".to_string()),
+            raw: Some(Password("SuperSecret123!".to_string())),
             flag_count: 1,
             ..Default::default()
         };
@@ -172,11 +204,11 @@ mod tests {
 
     #[test]
     fn test_repeated_password_flag_rejected() {
-        let opts = PasswordOptions {
-            raw: Some("second".to_string()),
+        let mut opts = PasswordOptions {
+            raw: Some(Password("second".to_string())),
             flag_count: 2,
             ..Default::default()
         };
-        assert_eq!(opts.validate_and_resolve(), Err(2));
+        assert!(matches!(opts.validate_and_resolve(), Err(2)));
     }
 }

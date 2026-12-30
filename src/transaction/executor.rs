@@ -94,14 +94,14 @@ pub struct TaskExecutor;
 impl TaskExecutor {
     /// Read an input file into memory with a strict `MAX_INPUT_BYTES` upper bound.
     pub fn read_bounded_file(path: &Path) -> Result<Vec<u8>, TaskError> {
-        if let Ok(meta) = path.metadata() {
-            let len = meta.len() as usize;
-            if len > MAX_INPUT_BYTES {
-                return Err(TaskError::SizeLimitExceeded(len));
-            }
+        let file = super::atomic::open_regular_file(path).map_err(TaskError::IoRead)?;
+        let len = file.metadata().map_err(TaskError::IoRead)?.len();
+        if len > MAX_INPUT_BYTES as u64 {
+            return Err(TaskError::SizeLimitExceeded(
+                len.try_into().unwrap_or(usize::MAX),
+            ));
         }
         let mut bytes = Vec::new();
-        let file = fs::File::open(path).map_err(TaskError::IoRead)?;
         let mut handle = file.take(MAX_INPUT_BYTES as u64 + 1);
         handle.read_to_end(&mut bytes).map_err(TaskError::IoRead)?;
         if bytes.len() > MAX_INPUT_BYTES {

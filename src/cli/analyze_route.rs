@@ -3,7 +3,6 @@
 
 use std::fs;
 use std::path::Path;
-use std::process;
 
 use super::args::{map_conversion_error_to_exit_code, CliArgs};
 use wordf::analyze_document;
@@ -14,7 +13,7 @@ use wordf::transaction::{
 };
 use wordf::{ConversionOptions, Diagnostic};
 
-pub fn run_analyze_route(args: &CliArgs, input_path: &Path, options: &ConversionOptions) -> ! {
+pub fn run_analyze_route(args: &CliArgs, input_path: &Path, options: &ConversionOptions) -> i32 {
     let is_stdin = input_path.as_os_str() == "-";
     if !is_stdin {
         let meta = match fs::metadata(input_path) {
@@ -24,23 +23,23 @@ pub fn run_analyze_route(args: &CliArgs, input_path: &Path, options: &Conversion
                     "Error: Input file {:?} does not exist or cannot be accessed: {}",
                     input_path, e
                 );
-                process::exit(4);
+                return 4;
             }
         };
         if meta.is_dir() {
             eprintln!("Error: --analyze mode does not support directory inputs. Please specify a single document.");
-            process::exit(2);
+            return 2;
         }
         if !meta.is_file() {
             eprintln!("Error: Input {:?} is not a regular file.", input_path);
-            process::exit(4);
+            return 4;
         }
     }
 
     if let Some(ref rep_path) = args.report_json {
         if rep_path.as_os_str() == "-" {
             eprintln!("Error: stdout report '-' is not supported by WorDF contract.");
-            process::exit(2);
+            return 2;
         }
         if !is_stdin {
             if fs::metadata(rep_path).is_ok() && is_same_file(rep_path, input_path) {
@@ -48,17 +47,17 @@ pub fn run_analyze_route(args: &CliArgs, input_path: &Path, options: &Conversion
                     "Error: JSON report {:?} points to the same file entity as input.",
                     rep_path
                 );
-                process::exit(2);
+                return 2;
             }
             if let Err(code) =
                 check_future_target_alias(rep_path, input_path, "JSON report", "input file")
             {
-                process::exit(code);
+                return code;
             }
         }
         if let Err(msg) = validate_output_target(rep_path, args.overwrite, "JSON report") {
             eprintln!("Error: {}", msg);
-            process::exit(4);
+            return 4;
         }
     }
 
@@ -68,14 +67,14 @@ pub fn run_analyze_route(args: &CliArgs, input_path: &Path, options: &Conversion
         let mut handle = std::io::stdin().take(wordf::format::MAX_INPUT_BYTES as u64 + 1);
         if let Err(e) = handle.read_to_end(&mut buf) {
             eprintln!("Error reading input from stdin: {}", e);
-            process::exit(4);
+            return 4;
         }
         if buf.len() > wordf::format::MAX_INPUT_BYTES {
             eprintln!(
                 "Error: Input from stdin exceeds maximum limit of {} bytes (128 MiB)",
                 wordf::format::MAX_INPUT_BYTES
             );
-            process::exit(6);
+            return 6;
         }
         buf
     } else {
@@ -88,11 +87,11 @@ pub fn run_analyze_route(args: &CliArgs, input_path: &Path, options: &Conversion
                     sz,
                     wordf::format::MAX_INPUT_BYTES
                 );
-                process::exit(6);
+                return 6;
             }
             Err(e) => {
                 eprintln!("Error reading input file {:?}: {}", input_path, e);
-                process::exit(4);
+                return 4;
             }
         }
     };
@@ -102,7 +101,7 @@ pub fn run_analyze_route(args: &CliArgs, input_path: &Path, options: &Conversion
             Ok(holder) => holder,
             Err(e) => {
                 eprintln!("Error during document analysis: {}", e);
-                process::exit(map_conversion_error_to_exit_code(&e.kind));
+                return map_conversion_error_to_exit_code(&e.kind);
             }
         };
     let effective_bytes = decrypted_holder.as_deref().unwrap_or(&input_bytes);
@@ -111,7 +110,7 @@ pub fn run_analyze_route(args: &CliArgs, input_path: &Path, options: &Conversion
         Ok(a) => a,
         Err(e) => {
             eprintln!("Error during document analysis: {}", e);
-            process::exit(map_conversion_error_to_exit_code(&e.kind));
+            return map_conversion_error_to_exit_code(&e.kind);
         }
     };
 
@@ -148,17 +147,17 @@ pub fn run_analyze_route(args: &CliArgs, input_path: &Path, options: &Conversion
         let json_str = format_analysis_json(&analysis);
         let mut rep_guard = match create_exclusive_temp_file(rep_path, "rep") {
             Ok(g) => g,
-            Err(code) => process::exit(code),
+            Err(code) => return code,
         };
         if let Err(e) = rep_guard.write_all_and_sync(json_str.as_bytes()) {
             rep_guard.cleanup();
             eprintln!("Error writing analysis JSON report: {}", e);
-            process::exit(4);
+            return 4;
         }
         if let Err(e) = atomic_commit_rename(&rep_guard.path, rep_path, args.overwrite) {
             rep_guard.cleanup();
             eprintln!("Error committing analysis JSON report: {}", e);
-            process::exit(4);
+            return 4;
         }
         rep_guard.committed = true;
     }
@@ -168,8 +167,8 @@ pub fn run_analyze_route(args: &CliArgs, input_path: &Path, options: &Conversion
             "Strict mode failure: {} warning(s) detected during document analysis.",
             analysis.warnings.len()
         );
-        process::exit(3);
+        return 3;
     }
 
-    process::exit(0);
+    0
 }

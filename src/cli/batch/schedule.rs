@@ -2,7 +2,6 @@
 //! License: GPL-3.0-or-later
 
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,20 +24,9 @@ const LOOKAHEAD: usize = 8;
 const MAX_BYPASSES: usize = 4;
 
 fn estimate_docx_memory(path: &Path) -> Option<u64> {
-    if !fs::symlink_metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    let file_bytes = metadata.len();
-    if !metadata.is_file() || file_bytes > MAX_INPUT_BYTES as u64 {
+    let file = wordf::transaction::atomic::open_regular_file(path).ok()?;
+    let file_bytes = file.metadata().ok()?.len();
+    if file_bytes > MAX_INPUT_BYTES as u64 {
         return None;
     }
     let mut reader = BufReader::new(file);

@@ -24,6 +24,7 @@ use wordf::font::{extract_font_family_names, is_cjk_char, FontFallbackChain};
 
 /// Maximum size of a single font file read during discovery (64 MiB).
 pub const MAX_FONT_FILE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_FONT_BYTES: usize = 256 * 1024 * 1024;
 
 pub struct DiscoveredFonts {
     pub(crate) sources_digest: Option<[u8; 32]>,
@@ -42,35 +43,23 @@ pub fn normalize_parent_dir(parent: Option<&Path>) -> PathBuf {
     }
 }
 
-fn read_bounded_font_file(path: &Path) -> io::Result<Vec<u8>> {
-    let meta = fs::metadata(path)?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Font path is not a regular file",
-        ));
-    }
-    if meta.len() > MAX_FONT_FILE_BYTES as u64 {
+fn read_bounded_font_file(path: &Path, remaining: &mut usize) -> io::Result<Vec<u8>> {
+    let file = wordf::transaction::atomic::open_regular_file(path)?;
+    let limit = MAX_FONT_FILE_BYTES.min(*remaining);
+    if file.metadata()?.len() > limit as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "Font file size ({} bytes) exceeds maximum limit of {} bytes (64 MiB)",
-                meta.len(),
-                MAX_FONT_FILE_BYTES
-            ),
+            format!("Font exceeds the remaining discovery limit of {limit} bytes"),
         ));
     }
-    let file = fs::File::open(path)?;
     let mut bytes = Vec::new();
-    file.take(MAX_FONT_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_FONT_FILE_BYTES {
+    let read = file.take(limit as u64 + 1).read_to_end(&mut bytes);
+    *remaining = remaining.saturating_sub(bytes.len());
+    read?;
+    if bytes.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "Font file exceeds maximum limit of {} bytes (64 MiB)",
-                MAX_FONT_FILE_BYTES
-            ),
+            format!("Font exceeds the remaining discovery limit of {limit} bytes"),
         ));
     }
     Ok(bytes)
@@ -160,8 +149,13 @@ pub fn inspect_font_chain(explicit_paths: &[PathBuf]) -> Result<DiscoveredFonts,
 
     let mut sources = Sha256::new();
     let mut first_font_fallback: Option<(Option<String>, Vec<u8>)> = None;
+    let mut remaining = MAX_TOTAL_FONT_BYTES;
     for ff in font_files {
-        match read_bounded_font_file(&ff) {
+        if remaining == 0 {
+            eprintln!("Warning: Total custom font discovery limit reached (256 MiB).");
+            break;
+        }
+        match read_bounded_font_file(&ff, &mut remaining) {
             Ok(bytes) => {
                 let path = ff.as_os_str().as_encoded_bytes();
                 sources.update((path.len() as u64).to_le_bytes());

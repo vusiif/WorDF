@@ -4,12 +4,11 @@
 use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process;
 
 use wordf::{ConversionErrorKind, InputFormat};
 
 pub use crate::cli::help::{print_help, print_version, TOOL_NAME, TOOL_VERSION};
-use crate::cli::password::PasswordOptions;
+use crate::cli::password::{Password, PasswordOptions};
 
 #[derive(Default, Clone)]
 pub struct CliArgs {
@@ -27,7 +26,7 @@ pub struct CliArgs {
     pub analyze: bool,
     pub resume: bool,
     pub pages: Option<Vec<usize>>,
-    pub password: Option<String>,
+    pub password: Option<Password>,
     pub metadata: wordf::DocumentMetadata,
     pub quiet: bool,
     pub verbose: bool,
@@ -84,10 +83,10 @@ pub fn parse_cli_args() -> Result<CliArgs, i32> {
         let arg_str = args[i].to_string_lossy();
         if arg_str == "--help" || arg_str == "-h" {
             print_help();
-            process::exit(0);
+            return Err(0);
         } else if arg_str == "--version" || arg_str == "-V" {
             print_version();
-            process::exit(0);
+            return Err(0);
         } else if arg_str == "-o" || arg_str == "--output" {
             i += 1;
             if i >= args.len() {
@@ -143,7 +142,7 @@ pub fn parse_cli_args() -> Result<CliArgs, i32> {
                 eprintln!("Error: Missing argument for '--password'");
                 return Err(2);
             }
-            pwd_opts.raw = Some(args[i].to_string_lossy().to_string());
+            pwd_opts.raw = Some(Password(args[i].to_string_lossy().into_owned()));
             pwd_opts.flag_count += 1;
         } else if arg_str == "--password-prompt" {
             pwd_opts.prompt = true;

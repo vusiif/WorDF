@@ -26,11 +26,11 @@ use wordf::report::BatchItemReport;
 use wordf::transaction::validate_output_target;
 use wordf::{ConversionOptions, PreparedConversion};
 
-pub struct BatchConfig {
+pub struct BatchConfig<'a> {
     pub input_dir: PathBuf,
     pub output_dir: PathBuf,
     pub report_json: Option<PathBuf>,
-    pub options: ConversionOptions,
+    pub options: &'a ConversionOptions,
     pub overwrite: bool,
     pub recursive: bool,
     pub strict: bool,
@@ -167,7 +167,7 @@ pub fn run_batch_conversion(
     let skipped_count = AtomicUsize::new(0);
     let items: Mutex<Vec<BatchItemReport>> = Mutex::new(Vec::with_capacity(total));
     let plan_items = &plan.items;
-    let conversion = PreparedConversion::new(&config.options);
+    let conversion = PreparedConversion::new(config.options);
 
     std::thread::scope(|s| {
         let schedule = &schedule;

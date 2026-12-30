@@ -14,19 +14,33 @@ use cli::{
 use wordf::transaction::{validate_and_isolate_targets, TargetPaths};
 use wordf::ConversionOptions;
 
+struct CliOptions(ConversionOptions);
+
+impl Drop for CliOptions {
+    fn drop(&mut self) {
+        if let Some(password) = &mut self.0.password {
+            cli::password::clear_password(password);
+        }
+    }
+}
+
 fn main() {
+    process::exit(run());
+}
+
+fn run() -> i32 {
     let t_start = Instant::now();
 
     let mut args = match parse_cli_args() {
         Ok(a) => a,
-        Err(code) => process::exit(code),
+        Err(code) => return code,
     };
 
     let input_path = args.input_path.take().unwrap();
     let batch_mode = input_path.is_dir();
     if args.memory_budget.is_some() && (!batch_mode || args.analyze) {
         eprintln!("Error: --max-memory is only supported for batch directory conversion.");
-        process::exit(2);
+        return 2;
     }
     if batch_mode && !args.analyze {
         if let Err(error) = cli::interrupt::install() {
@@ -39,7 +53,7 @@ fn main() {
     // Font discovery & multi-tiered fallback chain
     let mut discovered_fonts = match inspect_font_chain(&args.font_paths) {
         Ok(df) => df,
-        Err(code) => process::exit(code),
+        Err(code) => return code,
     };
     cli::discovery::record_configured_font_sources(discovered_fonts.sources_digest);
     // Only override DOCXIDE_FONTS when explicit --font-path flags were provided.
@@ -82,27 +96,30 @@ fn main() {
 
     let fallback_chain = std::mem::take(&mut discovered_fonts.fallback_chain);
 
-    let options = ConversionOptions {
+    let options = CliOptions(ConversionOptions {
         format: args.format,
         fallback_font_name: fallback_name,
         fallback_font_bytes: fallback_bytes,
         available_font_names: available_names,
         fallback_chain: (!fallback_chain.is_empty()).then_some(fallback_chain),
         pages: args.pages.clone(),
-        password: args.password.clone(),
+        password: args
+            .password
+            .take()
+            .map(cli::password::Password::into_string),
         metadata: (!args.metadata.is_empty()).then_some(args.metadata.clone()),
-    };
+    });
 
     // Route: Document Analysis Pre-flight Mode
     if args.analyze {
-        run_analyze_route(&args, &input_path, &options);
+        return run_analyze_route(&args, &input_path, &options.0);
     }
 
     let output_path = match args.output_pdf {
         Some(p) => p,
         None => {
             eprintln!("Error: Output path is required (e.g. -o output.pdf)");
-            process::exit(2);
+            return 2;
         }
     };
 
@@ -110,13 +127,13 @@ fn main() {
     if batch_mode {
         if output_path.as_os_str() == "-" {
             eprintln!("Error: Cannot output to stdout '-' in batch directory mode.");
-            process::exit(2);
+            return 2;
         }
         let batch_config = BatchConfig {
             input_dir: input_path,
             output_dir: output_path,
             report_json: args.report_json,
-            options,
+            options: &options.0,
             overwrite: args.overwrite,
             recursive: args.recursive,
             strict: args.strict,
@@ -126,10 +143,8 @@ fn main() {
             quiet: args.quiet,
             verbose: args.verbose,
         };
-        match run_batch_conversion(&batch_config, &cli::interrupt::REQUESTED) {
-            Ok(_) => process::exit(0),
-            Err(code) => process::exit(code),
-        }
+        return run_batch_conversion(&batch_config, &cli::interrupt::REQUESTED)
+            .map_or_else(|code| code, |_| 0);
     }
 
     let is_streaming = input_path.as_os_str() == "-" || output_path.as_os_str() == "-";
@@ -156,12 +171,12 @@ fn main() {
 
     let validated = match validate_and_isolate_targets(target_paths) {
         Ok(v) => v,
-        Err(code) => process::exit(code),
+        Err(code) => return code,
     };
 
     let single_config = SingleConfig {
         validated: &validated,
-        options: &options,
+        options: &options.0,
         discovered_fonts: &discovered_fonts,
         font_policy,
         strict: args.strict,
@@ -171,5 +186,5 @@ fn main() {
         t_start,
     };
 
-    run_single_conversion(&single_config);
+    run_single_conversion(&single_config)
 }

@@ -4,7 +4,6 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process;
 use std::time::Instant;
 
 use wordf::format::MAX_INPUT_BYTES;
@@ -31,8 +30,11 @@ pub struct SingleConfig<'a> {
     pub t_start: Instant,
 }
 
-pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
-    let input_bytes = read_input_bytes(&config.validated.input_canonical);
+pub fn run_single_conversion(config: &SingleConfig<'_>) -> i32 {
+    let input_bytes = match read_input_bytes(&config.validated.input_canonical) {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
 
     // Validate encryption and password fail-fast before attempting resume or conversion
     let decrypted_holder = match wordf::crypto::decrypt_office_document(
@@ -42,7 +44,7 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
         Ok(holder) => holder,
         Err(e) => {
             eprintln!("Error during conversion: {}", e);
-            process::exit(map_conversion_error_to_exit_code(&e.kind));
+            return map_conversion_error_to_exit_code(&e.kind);
         }
     };
     let effective_bytes = decrypted_holder.as_deref().unwrap_or(&input_bytes);
@@ -77,7 +79,7 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
             };
             if let Err(e) = write_report_file(rep_path, config, &meta) {
                 eprintln!("Error writing JSON report {:?}: {}", rep_path, e);
-                process::exit(4);
+                return 4;
             }
         }
         if !config.quiet {
@@ -86,7 +88,7 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
                 config.validated.output_pdf_path, config.validated.input_canonical
             );
         }
-        process::exit(0);
+        return 0;
     }
 
     if config.verbose {
@@ -108,7 +110,7 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
         Ok(out) => out,
         Err(e) => {
             eprintln!("Error during conversion: {}", e);
-            process::exit(map_conversion_error_to_exit_code(&e.kind));
+            return map_conversion_error_to_exit_code(&e.kind);
         }
     };
     let conv_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
@@ -165,7 +167,7 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
                 eprintln!("Error writing JSON report {:?}: {}", rep_path, e);
             }
         }
-        process::exit(3);
+        return 3;
     }
 
     // Stream output route: stdout
@@ -180,13 +182,13 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
             delivery_status: "committed",
             conv_ms,
         };
-        deliver_stdout(config, &output.pdf, &meta);
+        return deliver_stdout(config, &output.pdf, &meta);
     }
 
     // Two-phase commit: PDF temp + optional Report temp
     let mut pdf_guard = match create_exclusive_temp_file(&config.validated.output_pdf_path, "pdf") {
         Ok(g) => g,
-        Err(code) => process::exit(code),
+        Err(code) => return code,
     };
 
     if let Err(e) = pdf_guard.write_all_and_sync(&output.pdf) {
@@ -195,14 +197,17 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
             pdf_guard.path, e
         );
         pdf_guard.cleanup();
-        process::exit(4);
+        return 4;
     }
 
-    let mut report_guard = config.validated.report_json_path.as_ref().map(|rep_path| {
-        let mut r_guard = create_exclusive_temp_file(rep_path, "rep").unwrap_or_else(|c| {
-            pdf_guard.cleanup();
-            process::exit(c);
-        });
+    let mut report_guard = if let Some(rep_path) = &config.validated.report_json_path {
+        let mut r_guard = match create_exclusive_temp_file(rep_path, "rep") {
+            Ok(guard) => guard,
+            Err(code) => {
+                pdf_guard.cleanup();
+                return code;
+            }
+        };
         let meta = ReportMeta {
             effective_bytes,
             raw_input_len: input_bytes.len(),
@@ -221,10 +226,12 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
             );
             pdf_guard.cleanup();
             r_guard.cleanup();
-            process::exit(4);
+            return 4;
         }
-        r_guard
-    });
+        Some(r_guard)
+    } else {
+        None
+    };
 
     if let Err(code) = commit_two_phase_split(
         &mut pdf_guard,
@@ -234,7 +241,7 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
         config.validated.overwrite,
         config.validated.report_overwrite,
     ) {
-        process::exit(code);
+        return code;
     }
 
     let fp = crate::cli::resume::compute_conversion_fingerprint(
@@ -248,10 +255,11 @@ pub fn run_single_conversion(config: &SingleConfig<'_>) -> ! {
         &fp,
         &output.pdf,
     );
-    exit_committed(config);
+    report_committed(config);
+    0
 }
 
-fn exit_committed(config: &SingleConfig<'_>) -> ! {
+fn report_committed(config: &SingleConfig<'_>) {
     if config.verbose {
         eprintln!(
             "[verbose] Committed PDF to {:?} (total elapsed: {:.2}ms)",
@@ -259,18 +267,16 @@ fn exit_committed(config: &SingleConfig<'_>) -> ! {
             config.t_start.elapsed().as_secs_f64() * 1000.0
         );
     }
-    process::exit(0);
 }
 
-fn read_input_bytes(path: &Path) -> Vec<u8> {
+fn read_input_bytes(path: &Path) -> Result<Vec<u8>, i32> {
     if path.as_os_str() != "-" {
-        return TaskExecutor::read_bounded_file(path).unwrap_or_else(|err| {
+        return TaskExecutor::read_bounded_file(path).map_err(|err| {
             eprintln!("Error reading input file {:?}: {}", path, err);
-            let code = match err {
+            match err {
                 wordf::transaction::TaskError::SizeLimitExceeded(_) => 6,
                 _ => 4,
-            };
-            process::exit(code);
+            }
         });
     }
     let mut buf = Vec::new();
@@ -280,23 +286,23 @@ fn read_input_bytes(path: &Path) -> Vec<u8> {
         .is_err()
     {
         eprintln!("Error reading input from stdin");
-        process::exit(4);
+        return Err(4);
     }
     if buf.len() > MAX_INPUT_BYTES {
         eprintln!(
             "Error: Input size exceeds {} bytes (128 MiB)",
             MAX_INPUT_BYTES
         );
-        process::exit(6);
+        return Err(6);
     }
-    buf
+    Ok(buf)
 }
 
-fn deliver_stdout(config: &SingleConfig<'_>, pdf_bytes: &[u8], meta: &ReportMeta<'_>) -> ! {
+fn deliver_stdout(config: &SingleConfig<'_>, pdf_bytes: &[u8], meta: &ReportMeta<'_>) -> i32 {
     let mut stdout = std::io::stdout().lock();
     if let Err(e) = stdout.write_all(pdf_bytes).and_then(|_| stdout.flush()) {
         eprintln!("Error writing PDF output to stdout: {}", e);
-        process::exit(4);
+        return 4;
     }
     if let Some(ref rep_path) = config.validated.report_json_path {
         if let Err(e) = write_report_file(rep_path, config, meta) {
@@ -304,8 +310,9 @@ fn deliver_stdout(config: &SingleConfig<'_>, pdf_bytes: &[u8], meta: &ReportMeta
                 "output.report_commit_failed: Failed to write JSON report {:?}: {}. PDF was already delivered to stdout.",
                 rep_path, e
             );
-            process::exit(9);
+            return 9;
         }
     }
-    exit_committed(config);
+    report_committed(config);
+    0
 }

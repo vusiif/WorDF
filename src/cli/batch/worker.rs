@@ -142,7 +142,7 @@ pub fn execute_batch_item(
             effective_bytes,
             input_ext.as_deref(),
             &out_pdf,
-            &config.options,
+            config.options,
             config.strict,
         )
     {
@@ -175,7 +175,7 @@ pub fn execute_batch_item(
             let fp = crate::cli::resume::compute_conversion_fingerprint(
                 effective_bytes,
                 input_ext.as_deref(),
-                &config.options,
+                config.options,
                 config.strict,
             );
             let _ = crate::cli::resume::write_resume_fingerprint(&out_pdf, &fp, &res.output.pdf);
