@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use wordf::transaction::atomic::open_regular_file;
 use wordf::transaction::{atomic_commit_rename, create_exclusive_temp_file, resume_sidecar_path};
 use wordf::ConversionOptions;
 
@@ -13,6 +14,8 @@ use wordf::ConversionOptions;
 pub use wordf::transaction::RESUME_SIDECAR_EXT;
 
 const MAX_SIDECAR_BYTES: u64 = 256;
+// Advance when same-version changes can affect rendered output.
+const FINGERPRINT_DOMAIN: &[u8] = b"WORDF_FP_V3";
 
 /// Returns the lowercase input file extension, if present and valid UTF-8.
 pub fn normalized_input_ext(path: &Path) -> Option<String> {
@@ -35,11 +38,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn sha256_file_hex(path: &Path) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.is_symlink() || !meta.is_file() {
-        return None;
-    }
-    let mut file = fs::File::open(path).ok()?;
+    let mut file = open_regular_file(path).ok()?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -84,8 +83,12 @@ pub fn compute_conversion_fingerprint(
 ) -> String {
     let mut hasher = Sha256::new();
 
-    // Domain separation tag for canonical length-prefixed v2 fingerprint
-    hasher.update(b"WORDF_FP_V2");
+    hasher.update(FINGERPRINT_DOMAIN);
+    if let Some(digest) = super::discovery::configured_font_sources_digest() {
+        update_len_prefixed(&mut hasher, digest);
+    } else {
+        update_len_prefixed(&mut hasher, &[]);
+    }
 
     // 1. Tool version
     update_len_prefixed(&mut hasher, env!("CARGO_PKG_VERSION").as_bytes());
@@ -179,36 +182,57 @@ pub fn sidecar_path(pdf_path: &Path) -> std::path::PathBuf {
     resume_sidecar_path(pdf_path)
 }
 
-/// Returns true iff a non-symlink regular WorDF fingerprint sidecar already exists for `out_pdf`.
-pub fn is_wor_df_managed_pdf(out_pdf: &Path) -> bool {
-    let sidecar = sidecar_path(out_pdf);
-    match fs::symlink_metadata(&sidecar) {
-        Ok(meta) => !meta.is_symlink() && meta.is_file(),
-        Err(_) => false,
+fn read_resume_sidecar(out_pdf: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    open_regular_file(&sidecar_path(out_pdf))
+        .ok()?
+        .take(MAX_SIDECAR_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_SIDECAR_BYTES {
+        return None;
     }
+    let record = String::from_utf8(bytes).ok()?;
+    let (fingerprint, pdf_sha) = record.trim().split_once(':')?;
+    let is_digest = |value: &str| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit());
+    (is_digest(fingerprint) && is_digest(pdf_sha)).then_some(record)
 }
 
-/// Returns true iff `rep_path` is an existing regular non-symlink file whose first 1024 bytes
-/// start with `{` and contain `"schema_version"` (a WorDF JSON execution report).
+/// Recognize a WorDF sidecar by its two SHA-256 digests.
+pub fn is_wor_df_managed_pdf(out_pdf: &Path) -> bool {
+    read_resume_sidecar(out_pdf).is_some()
+}
+
+/// Recognize the ordered prefix emitted by WorDF's JSON report writers.
 pub fn is_wor_df_managed_report(rep_path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(rep_path) else {
-        return false;
-    };
-    if meta.is_symlink() || !meta.is_file() {
-        return false;
-    }
-    let Ok(file) = fs::File::open(rep_path) else {
+    let Ok(file) = open_regular_file(rep_path) else {
         return false;
     };
     let mut buf = Vec::with_capacity(1024);
     if file.take(1024).read_to_end(&mut buf).is_err() {
         return false;
     }
-    if !buf.starts_with(b"{") {
-        return false;
-    }
     let prefix = String::from_utf8_lossy(&buf);
-    prefix.contains("\"schema_version\"")
+    let tokens = [
+        "{",
+        "\"schema_version\"",
+        ":",
+        "1",
+        ",",
+        "\"tool\"",
+        ":",
+        "{",
+        "\"name\"",
+        ":",
+        "\"wordf\"",
+        ",",
+    ];
+    tokens
+        .iter()
+        .try_fold(prefix.as_ref(), |rest, token| {
+            rest.trim_start().strip_prefix(token)
+        })
+        .is_some()
 }
 
 /// Verifies that `path` is an existing, non-symlink, non-corrupt PDF file.
@@ -218,16 +242,15 @@ pub fn is_wor_df_managed_report(rep_path: &Path) -> bool {
 /// 3. Starts with b"%PDF-".
 /// 4. Within the last 1024 bytes (or whole file), contains b"%%EOF".
 pub fn verify_output_pdf_integrity(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let Ok(mut file) = open_regular_file(path) else {
         return false;
     };
-    if meta.is_symlink() || !meta.is_file() || meta.len() < 32 {
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() < 32 {
         return false;
     }
-
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
 
     // Check header
     let mut header = [0u8; 5];
@@ -265,36 +288,10 @@ pub fn check_resume_match(
         return false;
     }
 
-    let sidecar = sidecar_path(out_pdf);
-    let Ok(sc_meta) = fs::symlink_metadata(&sidecar) else {
+    let Some(recorded) = read_resume_sidecar(out_pdf) else {
         return false;
     };
-    if sc_meta.is_symlink() || !sc_meta.is_file() || sc_meta.len() > MAX_SIDECAR_BYTES {
-        return false;
-    }
-
-    let Ok(file) = fs::File::open(&sidecar) else {
-        return false;
-    };
-    let mut buf = Vec::new();
-    if file
-        .take(MAX_SIDECAR_BYTES + 1)
-        .read_to_end(&mut buf)
-        .is_err()
-        || buf.len() as u64 > MAX_SIDECAR_BYTES
-    {
-        return false;
-    }
-    let Ok(recorded) = String::from_utf8(buf) else {
-        return false;
-    };
-
-    let Some((recorded_conv_fp, recorded_pdf_sha)) = recorded.trim().split_once(':') else {
-        return false;
-    };
-    if recorded_conv_fp.len() != 64 || recorded_pdf_sha.len() != 64 {
-        return false;
-    }
+    let (recorded_conv_fp, recorded_pdf_sha) = recorded.trim().split_once(':').unwrap();
 
     let expected_fp =
         compute_conversion_fingerprint(effective_input_bytes, input_ext, options, strict);

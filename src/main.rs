@@ -41,6 +41,7 @@ fn main() {
         Ok(df) => df,
         Err(code) => process::exit(code),
     };
+    cli::discovery::record_configured_font_sources(discovered_fonts.sources_digest);
     // Only override DOCXIDE_FONTS when explicit --font-path flags were provided.
     // When DOCXIDE_FONTS is already set (including pointing to a single font file),
     // preserve it verbatim since docxide-pdf supports both files and directories.

@@ -1,10 +1,24 @@
 //! Font path inspection and TTC/TTF font discovery.
 //! License: GPL-3.0-or-later
 
+use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static CONFIGURED_FONT_SOURCES: OnceLock<[u8; 32]> = OnceLock::new();
+
+pub(crate) fn record_configured_font_sources(digest: Option<[u8; 32]>) {
+    if let Some(digest) = digest {
+        let _ = CONFIGURED_FONT_SOURCES.set(digest);
+    }
+}
+
+pub(crate) fn configured_font_sources_digest() -> Option<&'static [u8; 32]> {
+    CONFIGURED_FONT_SOURCES.get()
+}
 
 use wordf::font::{extract_font_family_names, is_cjk_char, FontFallbackChain};
 
@@ -12,6 +26,7 @@ use wordf::font::{extract_font_family_names, is_cjk_char, FontFallbackChain};
 pub const MAX_FONT_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct DiscoveredFonts {
+    pub(crate) sources_digest: Option<[u8; 32]>,
     pub font_dir: Option<PathBuf>,
     pub font_dirs: Vec<PathBuf>,
     pub family_names: Vec<String>,
@@ -71,6 +86,7 @@ pub fn inspect_fonts<P: AsRef<Path>>(path: Option<P>) -> Result<DiscoveredFonts,
 
 pub fn inspect_font_chain(explicit_paths: &[PathBuf]) -> Result<DiscoveredFonts, i32> {
     let mut df = DiscoveredFonts {
+        sources_digest: None,
         font_dir: None,
         font_dirs: Vec::new(),
         family_names: Vec::new(),
@@ -142,10 +158,15 @@ pub fn inspect_font_chain(explicit_paths: &[PathBuf]) -> Result<DiscoveredFonts,
         }
     }
 
+    let mut sources = Sha256::new();
     let mut first_font_fallback: Option<(Option<String>, Vec<u8>)> = None;
     for ff in font_files {
         match read_bounded_font_file(&ff) {
             Ok(bytes) => {
+                let path = ff.as_os_str().as_encoded_bytes();
+                sources.update((path.len() as u64).to_le_bytes());
+                sources.update(path);
+                sources.update(Sha256::digest(&bytes));
                 let extracted = extract_font_family_names(&bytes);
                 for name in &extracted {
                     if !df.family_names.contains(name) {
@@ -201,6 +222,7 @@ pub fn inspect_font_chain(explicit_paths: &[PathBuf]) -> Result<DiscoveredFonts,
         }
     }
 
+    df.sources_digest = Some(sources.finalize().into());
     Ok(df)
 }
 
