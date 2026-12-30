@@ -70,31 +70,23 @@ pub fn extract_doc_metadata(bytes: &[u8]) -> DocumentMetadata {
         Err(_) => return DocumentMetadata::default(),
     };
 
-    let mut stream_path = None;
-    for entry in comp.walk() {
-        if entry.is_stream() {
-            let name = entry.name();
-            if name.ends_with("SummaryInformation") && !name.contains("DocumentSummaryInformation")
-            {
-                stream_path = Some(entry.path().to_path_buf());
-                break;
-            }
-        }
-    }
-
-    let path = match stream_path {
-        Some(p) => p,
-        None => return DocumentMetadata::default(),
+    // CFB looks up stream names case-insensitively. Open the root stream directly
+    // so embedded objects cannot supply the parent document's metadata.
+    let Ok(stream) = comp.open_stream("/\u{0005}SummaryInformation") else {
+        return DocumentMetadata::default();
     };
-
-    let mut stream_data = Vec::new();
-    if let Ok(stream) = comp.open_stream(path) {
-        let _ = stream
-            .take(2 * 1024 * 1024 + 1)
-            .read_to_end(&mut stream_data);
+    const MAX_SUMMARY_BYTES: u64 = 2 * 1024 * 1024;
+    if stream.len() > MAX_SUMMARY_BYTES {
+        return DocumentMetadata::default();
     }
-
-    if stream_data.len() < 48 {
+    let mut stream_data = Vec::new();
+    if stream
+        .take(MAX_SUMMARY_BYTES + 1)
+        .read_to_end(&mut stream_data)
+        .is_err()
+        || stream_data.len() as u64 > MAX_SUMMARY_BYTES
+        || stream_data.len() < 48
+    {
         return DocumentMetadata::default();
     }
 
@@ -157,4 +149,42 @@ pub fn extract_doc_metadata(bytes: &[u8]) -> DocumentMetadata {
     }
 
     metadata
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn summary_information_must_be_at_the_root() {
+        let mut data = vec![0u8; 48];
+        data[..2].copy_from_slice(&0xfffeu16.to_le_bytes());
+        data[44..48].copy_from_slice(&48u32.to_le_bytes());
+        for value in [29, 1, PID_TITLE, 16, VT_LPSTR, 5] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(b"Test\0");
+        let read = |with_root| {
+            let mut container = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+            container.create_storage("/ObjectPool").unwrap();
+            container
+                .create_stream("/ObjectPool/\u{0005}SummaryInformation")
+                .unwrap()
+                .write_all(&data)
+                .unwrap();
+            if with_root {
+                container
+                    .create_stream("/\u{0005}summaryinformation")
+                    .unwrap()
+                    .write_all(&data)
+                    .unwrap();
+            }
+            container.flush().unwrap();
+            extract_doc_metadata(&container.into_inner().into_inner())
+        };
+        assert!(read(false).is_empty());
+        let metadata = read(true);
+        assert_eq!(metadata.title.as_deref(), Some("Test"));
+    }
 }
