@@ -79,22 +79,40 @@ pub fn get_file_identity(path: &Path) -> Option<(u32, u64)> {
     }
 }
 
-/// Check if two paths physically point to the same file entity (hard links, same inode/file_index).
-pub fn is_same_file(path_a: &Path, path_b: &Path) -> bool {
+/// Identifies the underlying file or directory, following links.
+pub fn physical_file_identity(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (fs::metadata(path_a), fs::metadata(path_b)) {
-            ma.dev() == mb.dev() && ma.ino() == mb.ino()
-        } else {
-            false
-        }
+        let metadata = fs::metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
     }
     #[cfg(windows)]
     {
-        if let (Some(id_a), Some(id_b)) = (get_file_identity(path_a), get_file_identity(path_b)) {
-            id_a == id_b
-        } else if let (Ok(ca), Ok(cb)) = (fs::canonicalize(path_a), fs::canonicalize(path_b)) {
+        get_file_identity(path).map(|(volume, index)| (u64::from(volume), index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Check if two paths physically point to the same file entity (hard links, same inode/file_index).
+pub fn is_same_file(path_a: &Path, path_b: &Path) -> bool {
+    if let (Some(a), Some(b)) = (
+        physical_file_identity(path_a),
+        physical_file_identity(path_b),
+    ) {
+        return a == b;
+    }
+    #[cfg(unix)]
+    {
+        false
+    }
+    #[cfg(windows)]
+    {
+        if let (Ok(ca), Ok(cb)) = (fs::canonicalize(path_a), fs::canonicalize(path_b)) {
             ca == cb
         } else {
             false

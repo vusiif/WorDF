@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use wordf::transaction::atomic::physical_file_identity;
 use wordf::transaction::{
     check_future_target_alias, collision_key, is_dir_case_insensitive, is_same_file,
     resume_sidecar_path, CollisionKey,
@@ -136,6 +137,15 @@ pub fn create_and_validate_batch_plan(
     let mut dir_case_cache: HashMap<PathBuf, bool> = HashMap::new();
     let mut target_map: HashMap<(PathBuf, CollisionKey), PathBuf> = HashMap::new();
     let mut items = Vec::with_capacity(files.len());
+    let mut input_identities = HashMap::with_capacity(files.len());
+    let mut unidentified_inputs = Vec::new();
+    for input in files {
+        if let Some(identity) = physical_file_identity(input) {
+            input_identities.entry(identity).or_insert(input);
+        } else {
+            unidentified_inputs.push(input);
+        }
+    }
 
     for in_path in files {
         let target = match compute_output_pdf_path(in_path, input_dir, output_dir) {
@@ -190,14 +200,21 @@ pub fn create_and_validate_batch_plan(
                 );
                 return Err(2);
             }
-            for f in files {
-                if is_same_file(f, &sidecar) {
-                    eprintln!(
-                        "Error: Resume sidecar {:?} points to the same file entity as input document {:?}.",
-                        sidecar, f
-                    );
-                    return Err(2);
-                }
+            let aliased_input = match physical_file_identity(&sidecar) {
+                Some(identity) => input_identities.get(&identity).copied().or_else(|| {
+                    unidentified_inputs
+                        .iter()
+                        .copied()
+                        .find(|f| is_same_file(f, &sidecar))
+                }),
+                None => files.iter().find(|f| is_same_file(f, &sidecar)),
+            };
+            if let Some(f) = aliased_input {
+                eprintln!(
+                    "Error: Resume sidecar {:?} points to the same file entity as input document {:?}.",
+                    sidecar, f
+                );
+                return Err(2);
             }
         }
 
