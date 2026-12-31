@@ -63,9 +63,11 @@ pub fn parse_cli_args() -> Result<CliArgs, i32> {
         return Err(2);
     }
 
-    // P0 positional route rejection
+    // Keep the retired command diagnostic for tokens that are not input paths.
     let first_arg = args[1].to_string_lossy();
-    if first_arg == "a" || first_arg == "b" || first_arg == "c" {
+    if matches!(first_arg.as_ref(), "a" | "b" | "c")
+        && PathBuf::from(&args[1]).symlink_metadata().is_err()
+    {
         eprintln!(
             "Error: P0 positional route syntax 'wordf <a|b|c> ...' has been deprecated and replaced by the P1 CLI contract."
         );
@@ -208,7 +210,9 @@ pub fn parse_cli_args() -> Result<CliArgs, i32> {
                 return Err(2);
             }
             match args[i].to_str() {
-                Some(s) if s.contains(',') => {
+                Some(s)
+                    if s.contains(',') && PathBuf::from(&args[i]).symlink_metadata().is_err() =>
+                {
                     for part in s.split(',') {
                         let trimmed = part.trim();
                         if !trimmed.is_empty() {

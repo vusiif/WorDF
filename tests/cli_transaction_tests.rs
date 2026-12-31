@@ -265,6 +265,44 @@ fn test_batch_sigint_preserves_completed_pdfs_and_resumes() {
 }
 
 #[test]
+fn analyze_accepts_a_real_input_named_like_a_retired_route() {
+    let dir = setup_test_sandbox("route_named_input");
+    fs::write(dir.join("a"), make_test_docx("Ordinary document")).unwrap();
+    let output = Command::new(get_bin_path())
+        .current_dir(&dir)
+        .args(["a", "--analyze"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn analysis_and_conversion_reject_final_input_symlinks() {
+    let dir = setup_test_sandbox("analyze_symlink");
+    let input = dir.join("doc.docx");
+    fs::write(&input, make_test_docx("Ordinary document")).unwrap();
+    let link = dir.join("link.docx");
+    std::os::unix::fs::symlink(&input, &link).unwrap();
+    for args in [&["--analyze"][..], &["-o", "out.pdf"][..]] {
+        let output = Command::new(get_bin_path())
+            .current_dir(&dir)
+            .arg(&link)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(4));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("not a regular file"));
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn test_case_1_input_output_alias_rejected() {
     let bin = get_bin_path();
     let dir = setup_test_sandbox("case1");
@@ -746,12 +784,15 @@ fn test_case_14_font_path_overrides_preset_env() {
     let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("assets/fonts/LXGWWenKaiLite-Regular.ttf");
 
+    let comma_path = dir.join("WenKai, Lite.ttf");
+    fs::copy(&font, &comma_path).unwrap();
+
     let status = Command::new(&bin)
         .arg(&input)
         .arg("-o")
         .arg(&out_pdf)
         .arg("--font-path")
-        .arg(&font)
+        .arg(&comma_path)
         .arg("--report-json")
         .arg(&report)
         .env("DOCXIDE_FONTS", dir.join("missing-font-dir"))

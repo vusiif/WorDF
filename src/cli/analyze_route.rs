@@ -16,7 +16,7 @@ use wordf::{ConversionOptions, Diagnostic};
 pub fn run_analyze_route(args: &CliArgs, input_path: &Path, options: &ConversionOptions) -> i32 {
     let is_stdin = input_path.as_os_str() == "-";
     if !is_stdin {
-        let meta = match fs::metadata(input_path) {
+        let meta = match fs::symlink_metadata(input_path) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!(
