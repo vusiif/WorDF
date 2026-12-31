@@ -125,6 +125,66 @@ fn test_unchanged_docx_borrows_input() {
 }
 
 #[test]
+fn latin_only_document_keeps_styles_even_when_metadata_changes() {
+    let styles = b"<w:styles/>";
+    let document =
+        b"<w:document><w:body><w:p><w:r><w:t>Latin</w:t></w:r></w:p></w:body></w:document>";
+    let docx =
+        build_zip_from_entries(&[("word/styles.xml", styles), ("word/document.xml", document)]);
+    let resolver = crate::font::FontResolver::new(
+        crate::font::FontFallbackChain::new(),
+        Vec::new(),
+        Some("Fallback".into()),
+        None,
+    );
+    let (unchanged, cjk) = adapt_docx_with_resolver_and_metadata(&docx, &resolver, None).unwrap();
+    assert_eq!(cjk, 0);
+    assert!(matches!(unchanged, Cow::Borrowed(_)));
+
+    let metadata = crate::DocumentMetadata {
+        title: Some("Changed".into()),
+        ..Default::default()
+    };
+    let (adapted, _) =
+        adapt_docx_with_resolver_and_metadata(&docx, &resolver, Some(&metadata)).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(adapted)).unwrap();
+    let mut actual_styles = Vec::new();
+    archive
+        .by_name("word/styles.xml")
+        .unwrap()
+        .read_to_end(&mut actual_styles)
+        .unwrap();
+    assert_eq!(actual_styles, styles);
+}
+
+#[test]
+fn cjk_in_any_late_text_part_triggers_styles_adaptation() {
+    let styles = b"<w:styles/>";
+    let text = "<w:p><w:r><w:t>中</w:t></w:r></w:p>";
+    for name in [
+        "word/document.xml",
+        "word/header1.xml",
+        "word/footer1.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+        "word/comments.xml",
+    ] {
+        let package =
+            build_zip_from_entries(&[("word/styles.xml", styles), (name, text.as_bytes())]);
+        let (adapted, cjk) = adapt_docx_cjk_in_memory(&package, Some("Fallback"), &[]).unwrap();
+        assert_eq!(cjk, 1, "{name}");
+        let mut archive = ZipArchive::new(Cursor::new(adapted)).unwrap();
+        let mut adapted_styles = String::new();
+        archive
+            .by_name("word/styles.xml")
+            .unwrap()
+            .read_to_string(&mut adapted_styles)
+            .unwrap();
+        assert!(adapted_styles.contains("Fallback"), "{name}");
+    }
+}
+
+#[test]
 fn test_adapt_docx_styles_xml_injection() {
     let input_zip = build_zip_from_entries(&[
         (

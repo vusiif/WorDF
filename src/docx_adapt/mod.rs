@@ -159,6 +159,7 @@ fn ensure_writer<'a>(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     first_changed_index: usize,
     capacity: usize,
+    deferred_styles: Option<usize>,
 ) -> Result<&'a mut ZipWriter<Cursor<Vec<u8>>>, ConversionError> {
     match writer {
         Some(writer) => Ok(writer),
@@ -166,6 +167,9 @@ fn ensure_writer<'a>(
             let mut new_writer = ZipWriter::new(Cursor::new(Vec::with_capacity(capacity)));
             // Copy the unchanged prefix in archive order when the first edit needs a writer.
             for index in 0..first_changed_index {
+                if deferred_styles == Some(index) {
+                    continue;
+                }
                 let file = open_zip_entry(archive, index)?;
                 let name = crate::format::docx::zip_entry_name(&file)?;
                 raw_copy_entry(&mut new_writer, file, &name)?;
@@ -248,6 +252,8 @@ pub fn adapt_docx_with_resolver_and_metadata_stats<'a>(
     let mut saw_rels = false;
 
     let mut writer = None;
+    let fallback_name = resolver.effective_fallback_name();
+    let mut deferred_styles = None;
     let mut total_cjk_in_package = 0;
     let mut remapped_cjk_in_package = 0;
     let mut missing_glyphs: Vec<char> = Vec::new();
@@ -286,7 +292,13 @@ pub fn adapt_docx_with_resolver_and_metadata_stats<'a>(
                     .compression_method(file.compression())
                     .unix_permissions(file.unix_mode().unwrap_or(0o644));
                 drop(file);
-                let writer = ensure_writer(&mut writer, &mut archive, i, docx_bytes.len())?;
+                let writer = ensure_writer(
+                    &mut writer,
+                    &mut archive,
+                    i,
+                    docx_bytes.len(),
+                    deferred_styles,
+                )?;
                 write_zip_entry(writer, &name, adapted_xml.as_bytes(), options)?;
             } else if let Some(writer) = &mut writer {
                 drop(file);
@@ -295,28 +307,10 @@ pub fn adapt_docx_with_resolver_and_metadata_stats<'a>(
             continue;
         }
 
-        if is_styles_part(&name) {
-            if let Some(fb) = resolver.effective_fallback_name() {
-                let xml_content = read_zip_entry_string_bounded(
-                    &mut file,
-                    &name,
-                    crate::format::docx::MAX_DOCX_AUX_XML_BYTES,
-                    &mut total_read_bytes,
-                )?;
-                let adapted_styles = adapt_styles_xml(&xml_content, fb, &resolver.available_fonts);
-                if adapted_styles != xml_content {
-                    let options = SimpleFileOptions::default()
-                        .compression_method(file.compression())
-                        .unix_permissions(file.unix_mode().unwrap_or(0o644));
-                    drop(file);
-                    let writer = ensure_writer(&mut writer, &mut archive, i, docx_bytes.len())?;
-                    write_zip_entry(writer, &name, adapted_styles.as_bytes(), options)?;
-                } else if let Some(writer) = &mut writer {
-                    drop(file);
-                    raw_copy_entry(writer, open_zip_entry(&mut archive, i)?, &name)?;
-                }
-                continue;
-            }
+        if fallback_name.is_some() && is_styles_part(&name) {
+            // A later header or note can be the first part that contains CJK.
+            deferred_styles = Some(i);
+            continue;
         }
 
         if let Some(meta) = meta_override {
@@ -333,7 +327,13 @@ pub fn adapt_docx_with_resolver_and_metadata_stats<'a>(
                     .compression_method(file.compression())
                     .unix_permissions(file.unix_mode().unwrap_or(0o644));
                 drop(file);
-                let writer = ensure_writer(&mut writer, &mut archive, i, docx_bytes.len())?;
+                let writer = ensure_writer(
+                    &mut writer,
+                    &mut archive,
+                    i,
+                    docx_bytes.len(),
+                    deferred_styles,
+                )?;
                 write_zip_entry(writer, &name, new_core.as_bytes(), options)?;
                 replaced_core = true;
                 continue;
@@ -355,7 +355,13 @@ pub fn adapt_docx_with_resolver_and_metadata_stats<'a>(
                         .compression_method(file.compression())
                         .unix_permissions(file.unix_mode().unwrap_or(0o644));
                     drop(file);
-                    let writer = ensure_writer(&mut writer, &mut archive, i, docx_bytes.len())?;
+                    let writer = ensure_writer(
+                        &mut writer,
+                        &mut archive,
+                        i,
+                        docx_bytes.len(),
+                        deferred_styles,
+                    )?;
                     write_zip_entry(writer, &name, &patched, options)?;
                 } else if let Some(writer) = &mut writer {
                     drop(file);
@@ -374,7 +380,13 @@ pub fn adapt_docx_with_resolver_and_metadata_stats<'a>(
         if !replaced_core {
             let new_core = crate::metadata::docx::build_core_properties_xml(meta, None);
             let entry_count = archive.len();
-            let writer = ensure_writer(&mut writer, &mut archive, entry_count, docx_bytes.len())?;
+            let writer = ensure_writer(
+                &mut writer,
+                &mut archive,
+                entry_count,
+                docx_bytes.len(),
+                deferred_styles,
+            )?;
             write_zip_entry(
                 writer,
                 "docProps/core.xml",
@@ -389,6 +401,40 @@ pub fn adapt_docx_with_resolver_and_metadata_stats<'a>(
                     SimpleFileOptions::default(),
                 )?;
             }
+        }
+    }
+
+    if let Some(index) = deferred_styles {
+        let mut file = open_zip_entry(&mut archive, index)?;
+        let name = crate::format::docx::zip_entry_name(&file)?;
+        if let Some(fallback) = fallback_name.filter(|_| total_cjk_in_package != 0) {
+            let styles = read_zip_entry_string_bounded(
+                &mut file,
+                &name,
+                crate::format::docx::MAX_DOCX_AUX_XML_BYTES,
+                &mut total_read_bytes,
+            )?;
+            let adapted = adapt_styles_xml(&styles, fallback, &resolver.available_fonts);
+            if adapted != styles {
+                let options = SimpleFileOptions::default()
+                    .compression_method(file.compression())
+                    .unix_permissions(file.unix_mode().unwrap_or(0o644));
+                drop(file);
+                let entry_count = archive.len();
+                let writer = ensure_writer(
+                    &mut writer,
+                    &mut archive,
+                    entry_count,
+                    docx_bytes.len(),
+                    deferred_styles,
+                )?;
+                write_zip_entry(writer, &name, adapted.as_bytes(), options)?;
+            } else if let Some(writer) = &mut writer {
+                drop(file);
+                raw_copy_entry(writer, open_zip_entry(&mut archive, index)?, &name)?;
+            }
+        } else if let Some(writer) = &mut writer {
+            raw_copy_entry(writer, file, &name)?;
         }
     }
 
