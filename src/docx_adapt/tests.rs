@@ -516,6 +516,24 @@ fn test_analyze_non_w_prefix_and_comment_exclusion() {
 }
 
 #[test]
+fn strict_word_namespace_is_preserved_when_editing_runs() {
+    let uri = "http://purl.oclc.org/ooxml/wordprocessingml/main";
+    let xml = format!(r#"<wp:p xmlns:wp="{uri}"><wp:r><wp:t>中</wp:t></wp:r></wp:p>"#);
+    let package = build_zip_from_entries(&[("word/document.xml", xml.as_bytes())]);
+    let (adapted, count) = adapt_docx_cjk_in_memory(&package, Some("Fallback"), &[]).unwrap();
+    assert_eq!(count, 1);
+    let mut archive = ZipArchive::new(Cursor::new(adapted)).unwrap();
+    let mut document = String::new();
+    archive
+        .by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut document)
+        .unwrap();
+    assert!(document.contains(&format!(r#"xmlns:w="{uri}""#)));
+    assert!(document.contains(r#"w:eastAsia="Fallback""#));
+}
+
+#[test]
 fn test_word_namespaces_and_drawing_text_are_distinct() {
     let word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     let resolver = crate::font::FontResolver::new(

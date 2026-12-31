@@ -7,12 +7,15 @@ use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::{NsReader, Reader};
 
 const WORD_NS: &[u8] = b"http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const STRICT_WORD_NS: &[u8] = b"http://purl.oclc.org/ooxml/wordprocessingml/main";
+const STRICT_WORD_DECLARATION: &str =
+    r#" xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main""#;
 const WORD_DECLARATION: &str =
     r#" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
 
 pub(super) fn is_word_name(resolved: ResolveResult<'_>, name: &[u8]) -> bool {
     match resolved {
-        ResolveResult::Bound(Namespace(uri)) => uri == WORD_NS,
+        ResolveResult::Bound(Namespace(uri)) => matches!(uri, WORD_NS | STRICT_WORD_NS),
         // Public XML helpers also accept snippets cut from a Word part.
         ResolveResult::Unknown(prefix) => prefix.as_slice() == b"w",
         ResolveResult::Unbound => name == b"t" || name == b"tblText",
@@ -117,13 +120,21 @@ fn canonical_word_xml(xml: &str) -> Option<(String, Option<String>)> {
     let mut changes = Vec::new();
     let mut declarations = Vec::new();
     let mut root_name_end = None;
+    let mut canonical_declaration = None;
     let mut name_edit = |name: &[u8], resolved: ResolveResult<'_>| {
         let prefix_len = name.iter().position(|&byte| byte == b':');
-        let word = matches!(resolved, ResolveResult::Bound(Namespace(uri)) if uri == WORD_NS);
+        let declaration = match &resolved {
+            ResolveResult::Bound(Namespace(WORD_NS)) => Some(WORD_DECLARATION),
+            ResolveResult::Bound(Namespace(STRICT_WORD_NS)) => Some(STRICT_WORD_DECLARATION),
+            _ => None,
+        };
         let has_w = prefix_len == Some(1) && name[0] == b'w';
         let start = offset(xml, name);
-        if word && !has_w {
-            changes.push((start, start + prefix_len.map_or(0, |len| len + 1), "w:"));
+        if let Some(declaration) = declaration {
+            canonical_declaration.get_or_insert(declaration);
+            if !has_w {
+                changes.push((start, start + prefix_len.map_or(0, |len| len + 1), "w:"));
+            }
         } else if has_w && !is_word_name(resolved, name) {
             changes.push((start, start + 1, shadow.as_str()));
         }
@@ -158,7 +169,11 @@ fn canonical_word_xml(xml: &str) -> Option<(String, Option<String>)> {
     let root_name_end = root_name_end?;
     let has_shadow = !declarations.is_empty();
     changes.extend(declarations);
-    changes.push((root_name_end, root_name_end, WORD_DECLARATION));
+    changes.push((
+        root_name_end,
+        root_name_end,
+        canonical_declaration.unwrap_or(WORD_DECLARATION),
+    ));
     let rewritten = apply_edits(xml, changes);
     Some((rewritten, has_shadow.then_some(shadow)))
 }
