@@ -328,6 +328,9 @@ fn scan_single_font_file(
         .insert(file_path.to_path_buf(), CachedFile { faces });
 }
 
+const MAX_FONT_DIRECTORIES: usize = 4_096;
+const MAX_FONT_DIRECTORY_ENTRIES: usize = 50_000;
+
 fn scan_font_dirs() -> FontLookup {
     let t0 = Instant::now();
     let mut index = FontLookup::new();
@@ -350,18 +353,20 @@ fn scan_font_dirs() -> FontLookup {
     let mut dirs_cached: u32 = 0;
     let mut dirs_scanned: u32 = 0;
     let mut visited_dirs = HashSet::new();
+    let mut visited_files = HashSet::new();
+    let mut remaining_entries = MAX_FONT_DIRECTORY_ENTRIES;
 
     let mut stack: Vec<PathBuf> = dirs;
     while let Some(dir) = stack.pop() {
-        if !visited_dirs.insert(dir.clone()) {
+        let Ok(canonical) = fs::canonicalize(&dir) else {
             continue;
-        }
+        };
 
-        if dir.is_file() {
-            if is_font_file(&dir) {
+        if canonical.is_file() {
+            if is_font_file(&dir) && visited_files.insert(canonical.clone()) {
                 files_scanned += 1;
                 scan_single_font_file(
-                    &dir,
+                    &canonical,
                     &mut index,
                     &mut mac_roman_index,
                     &mut off_weight_index,
@@ -371,18 +376,31 @@ fn scan_font_dirs() -> FontLookup {
             continue;
         }
 
+        let dir = canonical;
+        if visited_dirs.len() >= MAX_FONT_DIRECTORIES
+            || remaining_entries == 0
+            || !visited_dirs.insert(dir.clone())
+        {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
 
         let mut subdirs = Vec::new();
         let mut font_files = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries.take(remaining_entries) {
+            remaining_entries -= 1;
+            let Ok(entry) = entry else { continue };
             let path = entry.path();
             if path.is_dir() {
                 subdirs.push(path);
-            } else if is_font_file(&path) {
-                font_files.push(path);
+            } else if is_font_file(&path)
+                && let Ok(canonical) = fs::canonicalize(&path)
+                && canonical.is_file()
+                && visited_files.insert(canonical.clone())
+            {
+                font_files.push(canonical);
             }
         }
         stack.extend(subdirs);

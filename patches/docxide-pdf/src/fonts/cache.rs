@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
 #[derive(Clone)]
@@ -28,6 +29,16 @@ pub(super) struct FontCache {
 }
 
 const CACHE_VERSION: &str = "v4";
+const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn read_cache_text(reader: impl Read) -> Option<String> {
+    let mut content = String::new();
+    reader
+        .take(MAX_CACHE_BYTES + 1)
+        .read_to_string(&mut content)
+        .ok()?;
+    (content.len() as u64 <= MAX_CACHE_BYTES).then_some(content)
+}
 
 fn cache_path() -> Option<PathBuf> {
     let dir = if cfg!(target_os = "macos") {
@@ -57,7 +68,10 @@ pub(super) fn load_cache() -> FontCache {
     let Some(path) = cache_path() else {
         return fc;
     };
-    let Ok(content) = fs::read_to_string(&path) else {
+    if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+        return fc;
+    }
+    let Some(content) = fs::File::open(&path).ok().and_then(read_cache_text) else {
         return fc;
     };
     let mut lines = content.lines();
@@ -65,7 +79,7 @@ pub(super) fn load_cache() -> FontCache {
         return fc;
     }
     for line in lines {
-        let parts: Vec<&str> = line.split('\t').collect();
+        let parts: Vec<&str> = line.splitn(9, '\t').collect();
         match parts.first().copied() {
             Some("D") if parts.len() == 3 => {
                 let Ok(mtime) = parts[2].parse::<i64>() else {
@@ -144,12 +158,28 @@ pub(super) fn save_cache(cache: &FontCache) {
             }
         }
     }
-    let tmp_name = format!(".font-index.{}.tmp", std::process::id());
+    if out.len() as u64 > MAX_CACHE_BYTES {
+        return;
+    }
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_name = format!(".font-index.{}.{timestamp}.tmp", std::process::id());
     let tmp_path = match path.parent() {
         Some(dir) => dir.join(tmp_name),
         None => PathBuf::from(tmp_name),
     };
-    if fs::write(&tmp_path, out).is_ok() && fs::rename(&tmp_path, &path).is_err() {
+    let Ok(mut file) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+    else {
+        return;
+    };
+    let result = file.write_all(out.as_bytes());
+    drop(file);
+    if result.and_then(|()| fs::rename(&tmp_path, &path)).is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
 }
@@ -161,4 +191,16 @@ pub(super) fn dir_mtime(path: &Path) -> i64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_input_is_bounded_and_valid_utf8() {
+        assert_eq!(read_cache_text(&b"v4\n"[..]).as_deref(), Some("v4\n"));
+        assert!(read_cache_text(&[0xff][..]).is_none());
+        assert!(read_cache_text(std::io::repeat(b'x')).is_none());
+    }
 }
