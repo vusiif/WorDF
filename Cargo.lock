@@ -1237,6 +1237,7 @@ dependencies = [
  "base64",
  "cfb 0.17.0",
  "docxide-pdf",
+ "encoding_rs",
  "imagesize",
  "libc",
  "quick-xml",
