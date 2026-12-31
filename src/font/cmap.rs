@@ -29,18 +29,34 @@ impl FontCmap {
     /// Parse Unicode cmap subtables (Format 4 and Format 12) from raw font bytes.
     /// Supports TTF, OTF, and TTC fonts.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let font_offset = if bytes.starts_with(b"ttcf") {
-            if bytes.len() < 16 {
-                return None;
-            }
-            usize::try_from(u32::from_be_bytes([
-                bytes[12], bytes[13], bytes[14], bytes[15],
-            ]))
-            .ok()?
-        } else {
-            0
-        };
+        let mut seen_subtables = std::collections::HashSet::new();
+        if !bytes.starts_with(b"ttcf") {
+            return Self::from_face_offset(bytes, 0, &mut seen_subtables);
+        }
 
+        let count = usize::try_from(u32::from_be_bytes(bytes.get(8..12)?.try_into().ok()?)).ok()?;
+        let directory_end = 12usize.checked_add(count.checked_mul(4)?)?;
+        let mut result = Self::default();
+        let mut seen_faces = std::collections::HashSet::new();
+        for raw_offset in bytes.get(12..directory_end)?.chunks_exact(4) {
+            let offset = usize::try_from(u32::from_be_bytes(raw_offset.try_into().ok()?)).ok()?;
+            if offset < directory_end || !seen_faces.insert(offset) {
+                continue;
+            }
+            if let Some(mut cmap) = Self::from_face_offset(bytes, offset, &mut seen_subtables) {
+                result.format4_subtables.append(&mut cmap.format4_subtables);
+                result.format12_groups.append(&mut cmap.format12_groups);
+            }
+        }
+        (!result.format4_subtables.is_empty() || !result.format12_groups.is_empty())
+            .then_some(result)
+    }
+
+    fn from_face_offset(
+        bytes: &[u8],
+        font_offset: usize,
+        seen_subtables: &mut std::collections::HashSet<usize>,
+    ) -> Option<Self> {
         let header_end = font_offset.checked_add(12)?;
         if header_end > bytes.len() {
             return None;
@@ -119,7 +135,7 @@ impl FontCmap {
             let Some(sub_format_end) = sub_offset.checked_add(2) else {
                 continue;
             };
-            if !is_unicode || sub_format_end > bytes.len() {
+            if !is_unicode || sub_format_end > bytes.len() || !seen_subtables.insert(sub_offset) {
                 continue;
             }
 

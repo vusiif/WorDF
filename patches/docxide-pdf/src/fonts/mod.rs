@@ -328,14 +328,16 @@ fn try_font(
             Some(res) => res,
             None => {
                 if let Some(data) = discovery::find_extra_embedded_font(candidate)
-                    && let Some(metrics) = embed(&data, 0)
+                    && let Some(face_index) =
+                        best_registered_face(&data, ctx.used_chars).map(|(index, _)| index)
+                    && let Some(metrics) = embed(&data, face_index)
                 {
                     return Some(ResolvedFont {
                         metrics,
                         synthetic_bold: bold,
                         synthetic_italic: italic,
                         font_path: None,
-                        face_index: 0,
+                        face_index,
                     });
                 }
                 if let Some((names, data)) = discovery::get_default_embedded_font() {
@@ -727,6 +729,58 @@ fn cjk_fallback_fonts(script: CjkScript, serif: bool) -> &'static [&'static str]
     }
 }
 
+#[test]
+fn registered_collection_selects_a_face_with_the_requested_glyph() {
+    let font = include_bytes!("../../../../assets/fonts/LXGWWenKaiLite-Regular.ttf");
+    let tables_end = 12 + 16 * u16::from_be_bytes([font[4], font[5]]) as usize;
+    let offset = 20 + tables_end;
+    let mut collection = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
+    collection.extend_from_slice(&20u32.to_be_bytes());
+    collection.extend_from_slice(&(offset as u32).to_be_bytes());
+    collection.extend_from_slice(&font[..tables_end]);
+    collection.extend_from_slice(font);
+
+    for (face_offset, omit_cmap) in [(20, true), (offset, false)] {
+        let directory = &mut collection[face_offset + 12..face_offset + tables_end];
+        for table in directory.chunks_exact_mut(16) {
+            if omit_cmap && &table[..4] == b"cmap" {
+                table[..4].copy_from_slice(b"skip");
+            }
+            let table_offset = u32::from_be_bytes(table[8..12].try_into().unwrap());
+            table[8..12].copy_from_slice(&(table_offset + offset as u32).to_be_bytes());
+        }
+    }
+    assert_eq!(
+        best_registered_face(&collection, &HashSet::from(['中'])),
+        Some((1, 1))
+    );
+}
+
+// Keep the collection's first usable face on ties.
+fn best_registered_face(data: &[u8], chars: &HashSet<char>) -> Option<(u32, usize)> {
+    let mut best = None;
+    let face_count = ttf_parser::fonts_in_collection(data).unwrap_or(1);
+    if data.starts_with(b"ttcf") && face_count as usize > data.len().saturating_sub(12) / 4 {
+        return None;
+    }
+    for index in 0..face_count {
+        let Ok(face) = ttf_parser::Face::parse(data, index) else {
+            continue;
+        };
+        let coverage = chars
+            .iter()
+            .filter(|&&ch| face.glyph_index(ch).is_some())
+            .count();
+        if best.is_none_or(|(_, count)| coverage > count) {
+            best = Some((index, coverage));
+        }
+        if coverage == chars.len() {
+            break;
+        }
+    }
+    best
+}
+
 /// How many of `chars` the named font has glyphs for; 0 when it is not installed.
 fn glyph_coverage(name: &str, chars: &HashSet<char>) -> usize {
     if let Some((path, face_index, ..)) = discovery::find_font_file(name, false, false)
@@ -741,12 +795,9 @@ fn glyph_coverage(name: &str, chars: &HashSet<char>) -> usize {
     }
 
     if let Some(data) = discovery::find_extra_embedded_font(name)
-        && let Ok(face) = ttf_parser::Face::parse(&data, 0)
+        && let Some((_, coverage)) = best_registered_face(&data, chars)
     {
-        return chars
-            .iter()
-            .filter(|&&c| face.glyph_index(c).is_some())
-            .count();
+        return coverage;
     }
 
     if let Some((names, data)) = discovery::get_default_embedded_font() {

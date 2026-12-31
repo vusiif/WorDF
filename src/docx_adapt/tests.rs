@@ -37,6 +37,24 @@ fn build_test_ttf_format12(start_char: u32, end_char: u32) -> Vec<u8> {
     buf
 }
 
+#[test]
+fn ttc_coverage_includes_later_faces() {
+    let mut collection = b"ttcf\x00\x01\x00\x00\x00\x00\x00\x02".to_vec();
+    collection.resize(20, 0);
+    for (index, ch) in ['甲', '乙'].into_iter().enumerate() {
+        let font_offset = collection.len() as u32;
+        collection[12 + index * 4..16 + index * 4].copy_from_slice(&font_offset.to_be_bytes());
+        let mut font = build_test_ttf_format12(ch as u32, ch as u32);
+        font[20..24].copy_from_slice(&(font_offset + 28).to_be_bytes());
+        collection.extend_from_slice(&font);
+    }
+    let cmap = crate::font::FontCmap::from_bytes(&collection).unwrap();
+    assert!(cmap.has_glyph('甲', &collection));
+    assert!(cmap.has_glyph('乙', &collection));
+    assert!(!cmap.has_glyph('丙', &collection));
+    assert!(crate::font::FontCmap::from_bytes(&collection[..19]).is_none());
+}
+
 fn build_zip_from_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut buf = Cursor::new(Vec::new());
     {
