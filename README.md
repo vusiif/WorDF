@@ -197,7 +197,7 @@ When converting documents with East Asian / CJK text, font resolution follows a 
    - Built-in `LXGW WenKai Lite` in memory.
    - Full builds use this fallback when no usable custom fallback is discovered, including when `DOCXIDE_FONTS` is set but supplies no usable fallback. Lite builds omit it.
 
-The renderer shares registered custom fonts within a process. If distinct fonts register the same family alias, the first registered font keeps that alias. Use distinct aliases or separate processes when conversions require different fonts with the same family name.
+WorDF scopes custom fallback font registrations to each conversion or batch. Independent conversions can use different fonts under the same family alias in one process. Within one fallback chain, the first font registered for an alias takes priority.
 
 ### Character Coverage & Fail-Fast Guarantee
 - **Covered Range**: China National Standard GB 2312-80 (6,763 simplified Chinese characters), General Standard Chinese Characters List (通用规范汉字表 8,105 characters), ASCII, standard punctuation, and Latin symbols.

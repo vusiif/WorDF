@@ -17,6 +17,7 @@ static EMBEDDED_FONT_REGISTERED: Once = Once::new();
 pub(crate) struct PreparedFonts {
     resolver: OnceLock<crate::font::FontResolver>,
     custom_registered: Once,
+    custom_fonts: docxide_pdf::FallbackFontScope,
 }
 
 pub fn convert_doc_route_b(
@@ -132,11 +133,6 @@ pub(crate) fn convert_docx_with_fonts(
         });
     }
 
-    // Register caller-provided custom fallback font bytes and fallback chain items
-    fonts
-        .custom_registered
-        .call_once(|| register_custom_fallback_fonts(options));
-
     // Lazily decompress & register the built-in embedded CJK font at most once per process,
     // and only when the document actually contains CJK characters and the resolver uses it.
     if adapt.total_cjk_count > 0 && resolver.uses_embedded_font() {
@@ -152,11 +148,16 @@ pub(crate) fn convert_docx_with_fonts(
     }
 
     let (pdf_bytes, raw_page_count) =
-        docxide_pdf::convert_docx_bytes_to_pdf_bytes_requiring_glyphs(
-            adapt.docx.as_ref(),
-            options.pages.as_deref(),
-            &adapt.missing_glyphs,
-        )
+        docxide_pdf::with_fallback_font_scope(&fonts.custom_fonts, || {
+            fonts
+                .custom_registered
+                .call_once(|| register_custom_fallback_fonts(options));
+            docxide_pdf::convert_docx_bytes_to_pdf_bytes_requiring_glyphs(
+                adapt.docx.as_ref(),
+                options.pages.as_deref(),
+                &adapt.missing_glyphs,
+            )
+        })
         .map_err(|e| match e {
             docxide_pdf::Error::InvalidDocx(_)
             | docxide_pdf::Error::Zip(_)

@@ -1,5 +1,6 @@
 // Modified by WorDF: added in-memory fallback font registry, OsStr path splitting for DOCXIDE_FONTS, and direct font file scanning.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -23,10 +24,37 @@ type DefaultEmbeddedFontRecord = (Vec<String>, &'static [u8]);
 static DEFAULT_EMBEDDED_FONT: OnceLock<DefaultEmbeddedFontRecord> = OnceLock::new();
 
 type ExtraEmbeddedFontRecord = (Vec<String>, Arc<Vec<u8>>);
-static EXTRA_EMBEDDED_FONTS: OnceLock<RwLock<Vec<ExtraEmbeddedFontRecord>>> = OnceLock::new();
+type FallbackFontStore = RwLock<Vec<ExtraEmbeddedFontRecord>>;
+static EXTRA_EMBEDDED_FONTS: OnceLock<FallbackFontStore> = OnceLock::new();
 
-fn extra_embedded_fonts() -> &'static RwLock<Vec<ExtraEmbeddedFontRecord>> {
-    EXTRA_EMBEDDED_FONTS.get_or_init(|| RwLock::new(Vec::new()))
+/// Registry for custom fallback fonts shared by one conversion or batch.
+#[derive(Clone, Default)]
+pub struct FallbackFontScope(Arc<FallbackFontStore>);
+
+thread_local! {
+    static ACTIVE_FONTS: RefCell<Option<FallbackFontScope>> = const { RefCell::new(None) };
+}
+
+/// Run synchronous registration or rendering with this registry on the current thread.
+pub fn with_fallback_font_scope<T>(scope: &FallbackFontScope, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<FallbackFontScope>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_FONTS.with(|active| active.replace(self.0.take()));
+        }
+    }
+
+    let _restore = Restore(ACTIVE_FONTS.with(|active| active.replace(Some(scope.clone()))));
+    run()
+}
+
+fn with_font_store<T>(run: impl FnOnce(&FallbackFontStore) -> T) -> T {
+    let active = ACTIVE_FONTS.with(|active| active.borrow().clone());
+    match active {
+        Some(scope) => run(&scope.0),
+        None => run(EXTRA_EMBEDDED_FONTS.get_or_init(RwLock::default)),
+    }
 }
 
 pub fn register_default_embedded_font(names: Vec<String>, data: &'static [u8]) {
@@ -43,14 +71,14 @@ pub fn register_fallback_font_bytes(names: Vec<String>, bytes: Vec<u8>) {
 
 /// Copies a borrowed fallback font only when the registry needs a new entry.
 pub fn register_fallback_font_slice(names: Vec<String>, bytes: &[u8]) {
-    register_fallback_font(extra_embedded_fonts(), names, bytes, || {
-        Arc::new(bytes.to_vec())
+    with_font_store(|store| {
+        register_fallback_font(store, names, bytes, || Arc::new(bytes.to_vec()))
     });
 }
 
 /// Shares the caller's fallback font allocation with the renderer.
 pub fn register_shared_fallback_font(names: Vec<String>, bytes: &Arc<Vec<u8>>) {
-    register_fallback_font(extra_embedded_fonts(), names, bytes, || Arc::clone(bytes));
+    with_font_store(|store| register_fallback_font(store, names, bytes, || Arc::clone(bytes)));
 }
 
 fn register_fallback_font(
@@ -95,27 +123,31 @@ pub(super) fn find_extra_embedded_font(name: &str) -> Option<Arc<Vec<u8>>> {
     if target.is_empty() {
         return None;
     }
-    let Ok(guard) = extra_embedded_fonts().read() else {
-        log::error!("Fallback font registry lock is poisoned");
-        return None;
-    };
-    guard.iter().find_map(|(names, data)| {
-        names
-            .iter()
-            .any(|n| n.trim().to_lowercase() == target)
-            .then(|| Arc::clone(data))
+    with_font_store(|store| {
+        let Ok(guard) = store.read() else {
+            log::error!("Fallback font registry lock is poisoned");
+            return None;
+        };
+        guard.iter().find_map(|(names, data)| {
+            names
+                .iter()
+                .any(|n| n.trim().to_lowercase() == target)
+                .then(|| Arc::clone(data))
+        })
     })
 }
 
 pub(super) fn extra_embedded_font_primary_names() -> Vec<String> {
-    let Ok(guard) = extra_embedded_fonts().read() else {
-        log::error!("Fallback font registry lock is poisoned");
-        return Vec::new();
-    };
-    guard
-        .iter()
-        .filter_map(|(names, _)| names.first().cloned())
-        .collect()
+    with_font_store(|store| {
+        let Ok(guard) = store.read() else {
+            log::error!("Fallback font registry lock is poisoned");
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .filter_map(|(names, _)| names.first().cloned())
+            .collect()
+    })
 }
 
 /// Return all localized family names for a font face (deduplicated by lowercase),
@@ -232,6 +264,33 @@ fn custom_font_dirs(val: &OsStr) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrent_and_nested_conversions_keep_fallback_aliases_local() {
+        let first = FallbackFontScope::default();
+        let second = FallbackFontScope::default();
+        let barrier = std::sync::Barrier::new(2);
+        let alias = "WorDF test scope";
+        std::thread::scope(|threads| {
+            for (scope, byte) in [(&first, 1), (&second, 2)] {
+                let barrier = &barrier;
+                threads.spawn(move || {
+                    with_fallback_font_scope(scope, || {
+                        register_fallback_font_slice(vec![alias.into()], &[byte]);
+                        barrier.wait();
+                        assert_eq!(find_extra_embedded_font(alias).unwrap().as_slice(), &[byte]);
+                    })
+                });
+            }
+        });
+        with_fallback_font_scope(&first, || {
+            with_fallback_font_scope(&second, || {
+                assert_eq!(find_extra_embedded_font(alias).unwrap().as_slice(), &[2]);
+            });
+            assert_eq!(find_extra_embedded_font(alias).unwrap().as_slice(), &[1]);
+        });
+        assert!(find_extra_embedded_font(alias).is_none());
+    }
+
     use super::*;
 
     #[test]

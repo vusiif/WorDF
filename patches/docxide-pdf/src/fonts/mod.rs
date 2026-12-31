@@ -14,8 +14,8 @@ use pdf_writer::{Name, Pdf, Ref};
 use crate::model::{FontFamily, FontTable, Run};
 
 pub use discovery::{
-    register_default_embedded_font, register_fallback_font_bytes, register_fallback_font_slice,
-    register_shared_fallback_font,
+    FallbackFontScope, register_default_embedded_font, register_fallback_font_bytes,
+    register_fallback_font_slice, register_shared_fallback_font, with_fallback_font_scope,
 };
 pub(crate) use encoding::{encode_as_gids, to_winansi_bytes};
 

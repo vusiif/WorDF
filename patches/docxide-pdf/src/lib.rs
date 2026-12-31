@@ -11,8 +11,8 @@ mod raster_limits;
 
 pub use error::Error;
 pub use fonts::{
-    register_default_embedded_font, register_fallback_font_bytes, register_fallback_font_slice,
-    register_shared_fallback_font,
+    FallbackFontScope, register_default_embedded_font, register_fallback_font_bytes,
+    register_fallback_font_slice, register_shared_fallback_font, with_fallback_font_scope,
 };
 
 use std::path::Path;
@@ -37,7 +37,9 @@ pub fn convert_docx_bytes_to_pdf_bytes(input: &[u8]) -> Result<Vec<u8>, Error> {
 }
 
 /// For callers that require the actual positive page count directly from the layout assembly.
-pub fn convert_docx_bytes_to_pdf_bytes_with_page_count(input: &[u8]) -> Result<(Vec<u8>, usize), Error> {
+pub fn convert_docx_bytes_to_pdf_bytes_with_page_count(
+    input: &[u8],
+) -> Result<(Vec<u8>, usize), Error> {
     reject_old_env_vars()?;
     pdf::render_with_page_filter(&docx::parse_bytes(input)?, None)
 }
