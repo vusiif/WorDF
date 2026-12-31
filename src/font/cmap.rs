@@ -38,8 +38,8 @@ impl FontCmap {
         let directory_end = 12usize.checked_add(count.checked_mul(4)?)?;
         let mut result = Self::default();
         let mut seen_faces = std::collections::HashSet::new();
-        for raw_offset in bytes.get(12..directory_end)?.chunks_exact(4) {
-            let offset = usize::try_from(u32::from_be_bytes(raw_offset.try_into().ok()?)).ok()?;
+        for raw_offset in bytes.get(12..directory_end)?.as_chunks::<4>().0 {
+            let offset = usize::try_from(u32::from_be_bytes(*raw_offset)).ok()?;
             if offset < directory_end || !seen_faces.insert(offset) {
                 continue;
             }

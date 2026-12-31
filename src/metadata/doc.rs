@@ -140,7 +140,7 @@ pub fn extract_doc_metadata(bytes: &[u8]) -> DocumentMetadata {
         return DocumentMetadata::default();
     };
 
-    let properties = directory.chunks_exact(8).filter_map(|entry| {
+    let properties = directory.as_chunks::<8>().0.iter().filter_map(|entry| {
         let id = u32::from_le_bytes(entry[..4].try_into().unwrap());
         let offset = u32::from_le_bytes(entry[4..].try_into().unwrap()) as usize;
         let value = sec_data.get(offset..)?;
