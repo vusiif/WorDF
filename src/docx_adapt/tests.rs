@@ -438,6 +438,32 @@ fn test_analyze_non_w_prefix_and_comment_exclusion() {
 }
 
 #[test]
+fn test_word_namespaces_and_drawing_text_are_distinct() {
+    let word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    let resolver = crate::font::FontResolver::new(
+        Default::default(),
+        Vec::new(),
+        Some("Fallback".into()),
+        None,
+    );
+    let xml = format!(
+        r#"<x:document xmlns:x="{word}" xmlns:w="urn:drawing"><x:r><x:t>中</x:t><w:t>绘</w:t></x:r></x:document>"#
+    );
+    let (adapted, total, remapped) = adapt_xml_text_with_resolver_detailed(&xml, &resolver);
+    assert_eq!((total, remapped), (1, 1));
+    assert_eq!(count_cjk_in_xml_text_nodes(&xml), 1);
+    assert_eq!(count_cjk_in_xml_text_nodes(&adapted), 1);
+    assert!(adapted.contains(r#"xmlns:w="urn:drawing""#));
+    assert!(adapted.contains("<w:t>绘</w:t>"));
+    assert!(adapted.contains(r#"eastAsia="Fallback""#));
+
+    let xml = format!(r#"<document xmlns="{word}"><r><t>中</t></r></document>"#);
+    let (adapted, total, remapped) = adapt_xml_text_with_resolver_detailed(&xml, &resolver);
+    assert_eq!((total, remapped), (1, 1));
+    assert!(adapted.contains(r#"w:eastAsia="Fallback""#));
+}
+
+#[test]
 fn test_is_text_part_requires_xml_suffix_for_headers_footers() {
     assert!(is_text_part("word/header1.xml"));
     assert!(is_text_part("word/footer2.xml"));

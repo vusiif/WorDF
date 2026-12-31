@@ -499,6 +499,12 @@ pub fn adapt_xml_text_with_resolver_detailed(
     xml: &str,
     resolver: &FontResolver,
 ) -> (String, usize, usize) {
+    let normalized = super::namespaces::WordXml::new(xml);
+    let (edited, total, remapped) = adapt_canonical_text(&normalized.text, resolver);
+    (normalized.finish(edited), total, remapped)
+}
+
+fn adapt_canonical_text(xml: &str, resolver: &FontResolver) -> (String, usize, usize) {
     let mut out = String::with_capacity(xml.len() + 1024);
     let mut total_cjk = 0;
     let mut remapped_cjk = 0;
@@ -534,7 +540,7 @@ pub fn adapt_xml_text_with_resolver_detailed(
         if contains_nested_run(run_inner) {
             // Recursively adapt nested <w:r> elements (e.g. inside <w:drawing> / <w:ruby>)
             let (adapted_inner, nested_total, nested_remapped) =
-                adapt_xml_text_with_resolver_detailed(run_inner, resolver);
+                adapt_canonical_text(run_inner, resolver);
             total_cjk += nested_total;
             remapped_cjk += nested_remapped;
 
@@ -630,8 +636,9 @@ pub fn analyze_xml_cjk_runs(
 ) -> (usize, usize) {
     let mut total_cjk = 0;
     let mut remapped_cjk = 0;
+    let normalized = super::namespaces::WordXml::new(xml);
     scan_xml_runs_inner(
-        xml,
+        &normalized.text,
         resolver,
         include_all_when_no_fallback,
         false,

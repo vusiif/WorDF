@@ -2,7 +2,7 @@
 //! License: GPL-3.0-or-later
 
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::NsReader;
 
 use crate::font::count_cjk_chars;
 
@@ -45,30 +45,35 @@ pub fn find_tag_closing_bracket(slice: &str) -> Option<usize> {
     None
 }
 
-/// Traverse all XML text nodes (`<*:t>`, `<*:tblText>`), skipping comments, CDATA,
+/// Traverse WordprocessingML text nodes, skipping comments, CDATA,
 /// tags, and attribute values, while decoding XML character and predefined entities
 /// (e.g., `&#x4E2D;`, `&#20013;`, `&amp;`).
 pub fn for_each_xml_text_node<F>(xml: &str, mut f: F)
 where
     F: FnMut(&str),
 {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
     reader.config_mut().check_end_names = false;
 
     let mut in_text_depth: usize = 0;
     let mut text_buf = String::new();
 
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
+        match reader.read_resolved_event() {
+            Ok((namespace, Event::Start(e))) => {
                 let local = e.local_name();
-                if local.as_ref() == b"t" || local.as_ref() == b"tblText" {
+                if matches!(local.as_ref(), b"t" | b"tblText")
+                    && super::namespaces::is_word_name(namespace, e.name().as_ref())
+                {
                     in_text_depth += 1;
                 }
             }
-            Ok(Event::End(e)) => {
+            Ok((namespace, Event::End(e))) => {
                 let local = e.local_name();
-                if (local.as_ref() == b"t" || local.as_ref() == b"tblText") && in_text_depth > 0 {
+                if matches!(local.as_ref(), b"t" | b"tblText")
+                    && in_text_depth > 0
+                    && super::namespaces::is_word_name(namespace, e.name().as_ref())
+                {
                     in_text_depth -= 1;
                     if in_text_depth == 0 && !text_buf.is_empty() {
                         f(&text_buf);
@@ -76,12 +81,12 @@ where
                     }
                 }
             }
-            Ok(Event::Text(e)) if in_text_depth > 0 => {
+            Ok((_, Event::Text(e))) if in_text_depth > 0 => {
                 if let Ok(decoded) = e.xml10_content() {
                     text_buf.push_str(&decoded);
                 }
             }
-            Ok(Event::GeneralRef(e)) if in_text_depth > 0 => {
+            Ok((_, Event::GeneralRef(e))) if in_text_depth > 0 => {
                 if let Ok(Some(ch)) = e.resolve_char_ref() {
                     text_buf.push(ch);
                 } else if let Ok(name) = e.decode() {
@@ -90,10 +95,10 @@ where
                     }
                 }
             }
-            Ok(Event::CData(_)) | Ok(Event::Comment(_)) => {
+            Ok((_, Event::CData(_) | Event::Comment(_))) => {
                 // Skip CDATA and XML comments
             }
-            Ok(Event::Eof) => break,
+            Ok((_, Event::Eof)) => break,
             Err(_) => break,
             _ => {}
         }

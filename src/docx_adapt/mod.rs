@@ -1,6 +1,7 @@
 //! WorDF DOCX XML text parsing and CJK font adaptation.
 //! License: GPL-3.0-or-later
 
+mod namespaces;
 pub mod styles;
 pub mod xml;
 pub mod xml_util;

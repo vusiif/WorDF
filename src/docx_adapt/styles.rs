@@ -160,6 +160,19 @@ pub fn adapt_styles_xml(
     fallback_font: &str,
     available_fonts: &[String],
 ) -> String {
+    let normalized = super::namespaces::WordXml::new(styles_xml);
+    normalized.finish(adapt_canonical_styles(
+        &normalized.text,
+        fallback_font,
+        available_fonts,
+    ))
+}
+
+fn adapt_canonical_styles(
+    styles_xml: &str,
+    fallback_font: &str,
+    available_fonts: &[String],
+) -> String {
     let escaped_font = escape_xml_attr(fallback_font);
     let mut result = styles_xml.to_string();
 
