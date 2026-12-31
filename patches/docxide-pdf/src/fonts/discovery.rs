@@ -11,7 +11,9 @@ use std::{env, fs};
 use memmap2::Mmap;
 use ttf_parser::Face;
 
-use super::cache::{CachedFace, CachedFile, FontCache, dir_mtime, load_cache, save_cache};
+use super::cache::{
+    CachedFace, CachedFile, FileStamp, FontCache, cache_path, load_cache, save_cache,
+};
 
 /// (lowercase family name, bold, italic) -> (file path, face index within TTC)
 type FontLookup = HashMap<(String, bool, bool), (PathBuf, u32)>;
@@ -325,6 +327,113 @@ mod tests {
     }
 
     #[test]
+    fn font_cache_reuses_unchanged_files_and_rescans_missing_or_replaced_files() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                for file in ["fonts/main.ttf", "fonts/other.ttf", "font-index.tsv"] {
+                    let _ = fs::remove_file(self.0.join(file));
+                }
+                let _ = fs::remove_dir(self.0.join("fonts"));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+
+        fn write_font(path: &Path, family: &str, modified: SystemTime) {
+            let mut data =
+                include_bytes!("../../../../assets/fonts/LXGWWenKaiLite-Regular.ttf").to_vec();
+            let encode = |name: &str| {
+                name.encode_utf16()
+                    .flat_map(u16::to_be_bytes)
+                    .collect::<Vec<_>>()
+            };
+            let original = encode("LXGW WenKai Lite");
+            let updated = encode(family);
+            assert_eq!(original.len(), updated.len());
+            let offset = data
+                .windows(original.len())
+                .position(|bytes| bytes == original)
+                .unwrap();
+            data[offset..offset + updated.len()].copy_from_slice(&updated);
+            fs::write(path, data).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            env::temp_dir().join(format!("docxide-font-cache-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        let fonts = fixture.0.join("fonts");
+        fs::create_dir(&fonts).unwrap();
+        let main = fonts.join("main.ttf");
+        let other = fonts.join("other.ttf");
+        let index_path = fixture.0.join("font-index.tsv");
+        let first_stamp = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        write_font(&main, "WDF Cache Font A", first_stamp);
+        write_font(&other, "WDF Cache Font C", first_stamp);
+        let main_path = fs::canonicalize(&main).unwrap();
+        let other_path = fs::canonicalize(&other).unwrap();
+
+        let scan = || collect_font_files(vec![fonts.clone()], &load_cache(&index_path));
+        let selected = |scan: &FontScan, family: &str, path: &Path| {
+            assert_eq!(
+                scan.index.get(&(family.into(), false, false)),
+                Some(&(path.to_path_buf(), 0))
+            );
+        };
+        let cold = scan();
+        assert_eq!((cold.files_scanned, cold.files_cached), (2, 0));
+        selected(&cold, "wdf cache font a", &main_path);
+        selected(&cold, "wdf cache font c", &other_path);
+        save_cache(&index_path, &cold.cache);
+
+        let warm = scan();
+        assert_eq!((warm.files_scanned, warm.files_cached), (0, 2));
+        assert_eq!(warm.index, cold.index);
+
+        let original_size = fs::metadata(&main).unwrap().len();
+        write_font(
+            &main,
+            "WDF Cache Font B",
+            first_stamp + Duration::from_millis(2),
+        );
+        assert_eq!(fs::metadata(&main).unwrap().len(), original_size);
+        let replaced = scan();
+        assert_eq!((replaced.files_scanned, replaced.files_cached), (1, 1));
+        selected(&replaced, "wdf cache font b", &main_path);
+        assert!(
+            !replaced
+                .index
+                .contains_key(&("wdf cache font a".into(), false, false))
+        );
+        selected(&replaced, "wdf cache font c", &other_path);
+
+        let mut incomplete = replaced.cache;
+        assert!(incomplete.remove(&other_path).is_some());
+        save_cache(&index_path, &incomplete);
+        let recovered = scan();
+        assert_eq!((recovered.files_scanned, recovered.files_cached), (1, 1));
+        selected(&recovered, "wdf cache font b", &main_path);
+        selected(&recovered, "wdf cache font c", &other_path);
+        save_cache(&index_path, &recovered.cache);
+
+        let warm_again = scan();
+        assert_eq!((warm_again.files_scanned, warm_again.files_cached), (0, 2));
+        assert_eq!(warm_again.index, recovered.index);
+    }
+
+    #[test]
     fn first_listed_custom_dir_is_popped_first() {
         let joined = env::join_paths(["a", "", "b", "c"]).unwrap();
         let dirs = custom_font_dirs(&joined);
@@ -342,49 +451,89 @@ fn is_font_file(path: &Path) -> bool {
     matches!(font_ext(path).as_deref(), Some("ttf" | "otf" | "ttc"))
 }
 
-fn scan_single_font_file(
-    file_path: &Path,
-    index: &mut FontLookup,
-    mac_roman_index: &mut FontLookup,
-    off_weight_index: &mut FontLookup,
-    new_cache: &mut FontCache,
-) {
-    let Ok(file) = fs::File::open(file_path) else {
-        return;
-    };
-    let Ok(data) = (unsafe { Mmap::map(&file) }) else {
-        return;
-    };
+fn read_font_faces(file: &fs::File) -> Option<Vec<CachedFace>> {
+    let data = unsafe { Mmap::map(file) }.ok()?;
     let face_count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
     let mut faces = Vec::new();
     for face_idx in 0..face_count {
         if let Some((families, bold, italic, mac_roman_only, off_weight)) =
             read_font_style(&data, face_idx)
         {
-            for family in families {
-                let tier = if off_weight {
-                    &mut *off_weight_index
-                } else if mac_roman_only {
-                    &mut *mac_roman_index
-                } else {
-                    &mut *index
-                };
-                tier.entry((family.to_lowercase(), bold, italic))
-                    .or_insert((file_path.to_path_buf(), face_idx));
-                faces.push(CachedFace {
-                    family,
-                    bold,
-                    italic,
-                    face_index: face_idx,
-                    mac_roman_only,
-                    off_weight,
-                });
-            }
+            faces.extend(families.into_iter().map(|family| CachedFace {
+                family,
+                bold,
+                italic,
+                face_index: face_idx,
+                mac_roman_only,
+                off_weight,
+            }));
         }
     }
-    new_cache
-        .files
-        .insert(file_path.to_path_buf(), CachedFile { faces });
+    Some(faces)
+}
+
+#[derive(Default)]
+struct FontScan {
+    index: FontLookup,
+    mac_roman_index: FontLookup,
+    off_weight_index: FontLookup,
+    cache: FontCache,
+    files_scanned: usize,
+    files_cached: usize,
+}
+
+impl FontScan {
+    fn add_file(&mut self, path: PathBuf, metadata: &fs::Metadata, previous: &FontCache) {
+        let stamp = FileStamp::from_metadata(metadata);
+        if let Some(cached) = previous
+            .get(&path)
+            .filter(|cached| Some(cached.stamp) == stamp)
+        {
+            self.files_cached += 1;
+            self.index_faces(&path, &cached.faces);
+            self.cache.insert(path, cached.clone());
+            return;
+        }
+
+        let Ok(file) = fs::File::open(&path) else {
+            return;
+        };
+        let opened_stamp = file
+            .metadata()
+            .ok()
+            .and_then(|m| FileStamp::from_metadata(&m));
+        self.files_scanned += 1;
+        let Some(faces) = read_font_faces(&file) else {
+            return;
+        };
+        self.index_faces(&path, &faces);
+
+        // Persist only metadata from the file we parsed, and only if it stayed
+        // stable throughout the scan.
+        if let Some(stamp) = opened_stamp
+            && file
+                .metadata()
+                .ok()
+                .and_then(|m| FileStamp::from_metadata(&m))
+                == opened_stamp
+        {
+            self.cache.insert(path, CachedFile { stamp, faces });
+        }
+    }
+
+    fn index_faces(&mut self, path: &Path, faces: &[CachedFace]) {
+        for face in faces {
+            let tier = if face.off_weight {
+                &mut self.off_weight_index
+            } else if face.mac_roman_only {
+                &mut self.mac_roman_index
+            } else {
+                &mut self.index
+            };
+            tier.entry((face.family.to_lowercase(), face.bold, face.italic))
+                .or_insert_with(|| (path.to_path_buf(), face.face_index));
+        }
+    }
 }
 
 const MAX_FONT_DIRECTORIES: usize = 4_096;
@@ -392,45 +541,66 @@ const MAX_FONT_DIRECTORY_ENTRIES: usize = 50_000;
 
 fn scan_font_dirs() -> FontLookup {
     let t0 = Instant::now();
-    let mut index = FontLookup::new();
-    // Mac-Roman-only faces fill in only the families nothing else provides, so
-    // Apple's Symbol never shadows the vendored Microsoft Symbol (bullets).
-    let mut mac_roman_index = FontLookup::new();
-    // Off-weight faces fill in only the styles no regular-weight face provides.
-    let mut off_weight_index = FontLookup::new();
-    let dirs = font_directories();
-
-    let no_cache = env::var("DOCXIDE_NO_FONT_CACHE").is_ok();
-
-    let cache = if no_cache {
-        FontCache::default()
+    let cache_path = if env::var("DOCXIDE_NO_FONT_CACHE").is_ok() {
+        None
     } else {
-        load_cache()
+        cache_path()
     };
-    let mut new_cache = FontCache::default();
-    let mut files_scanned: u32 = 0;
-    let mut dirs_cached: u32 = 0;
-    let mut dirs_scanned: u32 = 0;
+    let cache = cache_path.as_deref().map(load_cache).unwrap_or_default();
+    let FontScan {
+        mut index,
+        mac_roman_index,
+        off_weight_index,
+        cache,
+        files_scanned,
+        files_cached,
+    } = collect_font_files(font_directories(), &cache);
+
+    // Mac-Roman-only and off-weight faces fill in styles missing from the main index.
+    let mut mac_only = HashSet::new();
+    for (key, value) in mac_roman_index {
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
+            mac_only.insert(slot.key().0.clone());
+            slot.insert(value);
+        }
+    }
+    for (key, value) in off_weight_index {
+        index.entry(key).or_insert(value);
+    }
+    let _ = MAC_ONLY_FAMILIES.set(mac_only);
+
+    if let Some(path) = cache_path {
+        save_cache(&path, &cache);
+    }
+
+    log::info!(
+        "Font scan: {:.1}ms, {} files cached / {} parsed → {} entries",
+        t0.elapsed().as_secs_f64() * 1000.0,
+        files_cached,
+        files_scanned,
+        index.len(),
+    );
+
+    index
+}
+
+fn collect_font_files(mut stack: Vec<PathBuf>, cache: &FontCache) -> FontScan {
+    let mut scan = FontScan::default();
     let mut visited_dirs = HashSet::new();
     let mut visited_files = HashSet::new();
     let mut remaining_entries = MAX_FONT_DIRECTORY_ENTRIES;
 
-    let mut stack: Vec<PathBuf> = dirs;
-    while let Some(dir) = stack.pop() {
-        let Ok(canonical) = fs::canonicalize(&dir) else {
+    while let Some(path) = stack.pop() {
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            continue;
+        };
+        let Ok(metadata) = fs::metadata(&canonical) else {
             continue;
         };
 
-        if canonical.is_file() {
-            if is_font_file(&dir) && visited_files.insert(canonical.clone()) {
-                files_scanned += 1;
-                scan_single_font_file(
-                    &canonical,
-                    &mut index,
-                    &mut mac_roman_index,
-                    &mut off_weight_index,
-                    &mut new_cache,
-                );
+        if metadata.is_file() {
+            if is_font_file(&path) && visited_files.insert(canonical.clone()) {
+                scan.add_file(canonical, &metadata, cache);
             }
             continue;
         }
@@ -447,7 +617,6 @@ fn scan_font_dirs() -> FontLookup {
         };
 
         let mut subdirs = Vec::new();
-        let mut font_files = Vec::new();
         for entry in entries.take(remaining_entries) {
             remaining_entries -= 1;
             let Ok(entry) = entry else { continue };
@@ -456,87 +625,17 @@ fn scan_font_dirs() -> FontLookup {
                 subdirs.push(path);
             } else if is_font_file(&path)
                 && let Ok(canonical) = fs::canonicalize(&path)
-                && canonical.is_file()
+                && let Ok(metadata) = fs::metadata(&canonical)
+                && metadata.is_file()
                 && visited_files.insert(canonical.clone())
             {
-                font_files.push(canonical);
+                scan.add_file(canonical, &metadata, cache);
             }
         }
         stack.extend(subdirs);
-
-        if font_files.is_empty() {
-            continue;
-        }
-
-        let current_mtime = dir_mtime(&dir);
-
-        if let Some(&cached_mtime) = cache.dir_mtimes.get(&dir)
-            && cached_mtime == current_mtime
-        {
-            dirs_cached += 1;
-            new_cache.dir_mtimes.insert(dir.clone(), current_mtime);
-            for file_path in &font_files {
-                if let Some(cached_file) = cache.files.get(file_path) {
-                    for face in &cached_file.faces {
-                        let tier = if face.off_weight {
-                            &mut off_weight_index
-                        } else if face.mac_roman_only {
-                            &mut mac_roman_index
-                        } else {
-                            &mut index
-                        };
-                        tier.entry((face.family.to_lowercase(), face.bold, face.italic))
-                            .or_insert((file_path.clone(), face.face_index));
-                    }
-                    new_cache
-                        .files
-                        .insert(file_path.clone(), cached_file.clone());
-                }
-            }
-            continue;
-        }
-
-        // Directory changed — scan all font files in it
-        dirs_scanned += 1;
-        new_cache.dir_mtimes.insert(dir, current_mtime);
-        for file_path in font_files {
-            files_scanned += 1;
-            scan_single_font_file(
-                &file_path,
-                &mut index,
-                &mut mac_roman_index,
-                &mut off_weight_index,
-                &mut new_cache,
-            );
-        }
     }
 
-    let mut mac_only = HashSet::new();
-    for (key, value) in mac_roman_index {
-        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
-            mac_only.insert(slot.key().0.clone());
-            slot.insert(value);
-        }
-    }
-    for (key, value) in off_weight_index {
-        index.entry(key).or_insert(value);
-    }
-    let _ = MAC_ONLY_FAMILIES.set(mac_only);
-
-    if !no_cache {
-        save_cache(&new_cache);
-    }
-
-    log::info!(
-        "Font scan: {:.1}ms, {} dirs cached / {} scanned, {} files parsed → {} entries",
-        t0.elapsed().as_secs_f64() * 1000.0,
-        dirs_cached,
-        dirs_scanned,
-        files_scanned,
-        index.len(),
-    );
-
-    index
+    scan
 }
 
 fn get_font_index() -> &'static FontLookup {

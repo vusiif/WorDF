@@ -1,4 +1,4 @@
-// Modified by WorDF: made font index cache persistence atomic and filtered TSV control characters.
+// Modified by WorDF: persisted font faces with per-file cache stamps and atomic writes.
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -17,18 +17,32 @@ pub(super) struct CachedFace {
     pub(super) off_weight: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileStamp {
+    len: u64,
+    modified_ns: u128,
+}
+
+impl FileStamp {
+    pub(super) fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
+        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified_ns: modified.as_nanos(),
+        })
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct CachedFile {
+    pub(super) stamp: FileStamp,
     pub(super) faces: Vec<CachedFace>,
 }
 
-#[derive(Default)]
-pub(super) struct FontCache {
-    pub(super) dir_mtimes: HashMap<PathBuf, i64>,
-    pub(super) files: HashMap<PathBuf, CachedFile>,
-}
+pub(super) type FontCache = HashMap<PathBuf, CachedFile>;
 
-const CACHE_VERSION: &str = "v4";
+// v4 entries describe the directory timestamp only and cannot validate individual files.
+const CACHE_VERSION: &str = "v5";
 const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 
 fn read_cache_text(reader: impl Read) -> Option<String> {
@@ -40,7 +54,7 @@ fn read_cache_text(reader: impl Read) -> Option<String> {
     (content.len() as u64 <= MAX_CACHE_BYTES).then_some(content)
 }
 
-fn cache_path() -> Option<PathBuf> {
+pub(super) fn cache_path() -> Option<PathBuf> {
     let dir = if cfg!(target_os = "macos") {
         env::var("HOME")
             .ok()
@@ -63,91 +77,90 @@ fn cache_path() -> Option<PathBuf> {
     dir.map(|d| d.join("font-index.tsv"))
 }
 
-pub(super) fn load_cache() -> FontCache {
-    let mut fc = FontCache::default();
-    let Some(path) = cache_path() else {
-        return fc;
-    };
-    if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
-        return fc;
+pub(super) fn load_cache(path: &Path) -> FontCache {
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return FontCache::default();
     }
-    let Some(content) = fs::File::open(&path).ok().and_then(read_cache_text) else {
-        return fc;
+    let Some(content) = fs::File::open(path).ok().and_then(read_cache_text) else {
+        return FontCache::default();
     };
+    parse_cache(&content)
+}
+
+fn parse_cache(content: &str) -> FontCache {
+    let mut cache = FontCache::default();
     let mut lines = content.lines();
     if lines.next() != Some(CACHE_VERSION) {
-        return fc;
+        return cache;
     }
     for line in lines {
-        let parts: Vec<&str> = line.splitn(9, '\t').collect();
-        match parts.first().copied() {
-            Some("D") if parts.len() == 3 => {
-                let Ok(mtime) = parts[2].parse::<i64>() else {
+        let parts: Vec<_> = line.splitn(11, '\t').collect();
+        let ["F", path, len, modified_ns, face_fields @ ..] = parts.as_slice() else {
+            continue;
+        };
+        let (Ok(len), Ok(modified_ns)) = (len.parse(), modified_ns.parse()) else {
+            continue;
+        };
+        let face = match face_fields {
+            [] => None,
+            [family, bold, italic, index, mac_roman, off_weight] => {
+                let Ok(face_index) = index.parse() else {
                     continue;
                 };
-                fc.dir_mtimes.insert(PathBuf::from(parts[1]), mtime);
+                Some(CachedFace {
+                    family: family.to_string(),
+                    bold: *bold == "1",
+                    italic: *italic == "1",
+                    face_index,
+                    mac_roman_only: *mac_roman == "1",
+                    off_weight: *off_weight == "1",
+                })
             }
-            Some("F") if parts.len() == 8 => {
-                let Ok(face_index) = parts[5].parse::<u32>() else {
-                    continue;
-                };
-                fc.files
-                    .entry(PathBuf::from(parts[1]))
-                    .or_default()
-                    .faces
-                    .push(CachedFace {
-                        family: parts[2].to_string(),
-                        bold: parts[3] == "1",
-                        italic: parts[4] == "1",
-                        face_index,
-                        mac_roman_only: parts[6] == "1",
-                        off_weight: parts[7] == "1",
-                    });
-            }
-            Some("F") if parts.len() == 3 && parts[2] == "-" => {
-                fc.files.entry(PathBuf::from(parts[1])).or_default();
-            }
-            _ => {}
+            _ => continue,
+        };
+        let stamp = FileStamp { len, modified_ns };
+        let entry = cache
+            .entry(PathBuf::from(path))
+            .or_insert_with(|| CachedFile {
+                stamp,
+                faces: Vec::new(),
+            });
+        if entry.stamp == stamp {
+            entry.faces.extend(face);
         }
     }
-    fc
+    cache
 }
 
 fn has_tsv_control_chars(s: &str) -> bool {
     s.contains(['\t', '\n', '\r'])
 }
 
-pub(super) fn save_cache(cache: &FontCache) {
-    let Some(path) = cache_path() else {
-        return;
-    };
+pub(super) fn save_cache(path: &Path, cache: &FontCache) {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
     let mut out = String::from(CACHE_VERSION);
     out.push('\n');
-    for (dir_path, mtime) in &cache.dir_mtimes {
-        let dir_str = dir_path.to_string_lossy();
-        if has_tsv_control_chars(&dir_str) {
+    for (file_path, cached) in cache {
+        let Some(path_str) = file_path.to_str() else {
+            continue;
+        };
+        if has_tsv_control_chars(path_str) {
             continue;
         }
-        let _ = writeln!(out, "D\t{dir_str}\t{mtime}");
-    }
-    for (file_path, cached) in &cache.files {
-        let path_str = file_path.to_string_lossy();
-        if has_tsv_control_chars(&path_str) {
-            continue;
-        }
+        let FileStamp { len, modified_ns } = cached.stamp;
         if cached.faces.is_empty() {
-            let _ = writeln!(out, "F\t{path_str}\t-");
-        } else {
+            let _ = writeln!(out, "F\t{path_str}\t{len}\t{modified_ns}");
+        } else if cached
+            .faces
+            .iter()
+            .all(|face| !has_tsv_control_chars(&face.family))
+        {
             for face in &cached.faces {
-                if has_tsv_control_chars(&face.family) {
-                    continue;
-                }
                 let _ = writeln!(
                     out,
-                    "F\t{path_str}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "F\t{path_str}\t{len}\t{modified_ns}\t{}\t{}\t{}\t{}\t{}\t{}",
                     face.family,
                     u8::from(face.bold),
                     u8::from(face.italic),
@@ -179,18 +192,9 @@ pub(super) fn save_cache(cache: &FontCache) {
     };
     let result = file.write_all(out.as_bytes());
     drop(file);
-    if result.and_then(|()| fs::rename(&tmp_path, &path)).is_err() {
+    if result.and_then(|()| fs::rename(&tmp_path, path)).is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
-}
-
-pub(super) fn dir_mtime(path: &Path) -> i64 {
-    fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -198,8 +202,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn directory_timestamp_cache_is_ignored() {
+        let legacy = "v4\nD\tfonts\t123\nF\tfonts/font.ttf\tLegacy\t0\t0\t0\t0\t0\n";
+        assert!(parse_cache(legacy).is_empty());
+    }
+
+    #[test]
     fn cache_input_is_bounded_and_valid_utf8() {
-        assert_eq!(read_cache_text(&b"v4\n"[..]).as_deref(), Some("v4\n"));
+        assert_eq!(read_cache_text(&b"v5\n"[..]).as_deref(), Some("v5\n"));
         assert!(read_cache_text(&[0xff][..]).is_none());
         assert!(read_cache_text(std::io::repeat(b'x')).is_none());
     }
