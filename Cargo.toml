@@ -1,6 +1,6 @@
 [package]
 name = "wordf"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Independent DOC / DOCX to PDF converter in Rust"

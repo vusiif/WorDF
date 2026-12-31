@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.1]
+
+### Fixed
+- DOCX text detection and font adaptation recognize alternate prefixes and default namespaces, preserve Strict WordprocessingML namespaces, and keep DrawingML text separate from Word runs.
+- Custom fallback fonts in TrueType collections can supply glyphs from later faces. Independent conversions and batches use separate custom fallback font registrations.
+- Word 97–2003 DOC metadata decodes ANSI fields using the document's SummaryInformation code page when supported.
+- The CLI accepts existing inputs named `a`, `b`, or `c` and literal font paths containing commas. Analysis and single-file conversion both reject final input symlinks.
+
+### Changed
+- Font discovery deduplicates directory and file aliases, bounds directory traversal and index reads, and writes the font index through an exclusively created temporary file.
+- DOCX adaptation skips style rewrites when no supported Word text part contains CJK text.
+- The first `--resume` run after upgrading regenerates PDFs tracked by older versions because the conversion fingerprint includes the WorDF version.
+
+### Tests
+- Batch regression tests check PDF contents and report statuses when resuming and verify budget admission and multi-worker cancellation.
+
 ## [2.1.0]
 
 ### Changed

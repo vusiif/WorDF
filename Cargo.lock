@@ -1231,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "wordf"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aes",
  "base64",
