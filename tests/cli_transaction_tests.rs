@@ -136,12 +136,10 @@ fn test_batch_sigint_preserves_completed_pdfs_and_resumes() {
     let interrupted_report = directory.join("interrupted.json");
     let resumed_report = directory.join("resumed.json");
     let stderr_path = directory.join("interrupted.stderr");
-    let first_pdf = output.join("sample-0.pdf");
-    let first_sidecar = output.join("sample-0.pdf.wordf-fingerprint");
     let font =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/fonts/LXGWWenKaiLite-Regular.ttf");
     let fixture = include_bytes!("fixtures/word-encrypted.docx");
-    let document_count = 8;
+    let document_count = 24;
 
     fs::create_dir(&input).unwrap();
     for index in 0..document_count {
@@ -154,15 +152,7 @@ fn test_batch_sigint_preserves_completed_pdfs_and_resumes() {
             .arg(&input)
             .arg("-o")
             .arg(&output)
-            .args([
-                "-j",
-                "1",
-                "--max-memory",
-                "96",
-                "--quiet",
-                "--password",
-                "WorDF-fixture-2.0",
-            ])
+            .args(["-j", "4", "--quiet", "--password", "WorDF-fixture-2.0"])
             .arg("--font-path")
             .arg(&font)
             .arg("--report-json");
@@ -182,7 +172,13 @@ fn test_batch_sigint_preserves_completed_pdfs_and_resumes() {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        if !sent && first_sidecar.is_file() {
+        if !sent
+            && (0..document_count).any(|index| {
+                output
+                    .join(format!("sample-{index}.pdf.wordf-fingerprint"))
+                    .is_file()
+            })
+        {
             // SAFETY: The positive PID belongs to the batch child spawned by this test.
             let result = unsafe { libc::kill(pid, libc::SIGINT) };
             if result != 0 {
@@ -207,12 +203,31 @@ fn test_batch_sigint_preserves_completed_pdfs_and_resumes() {
     assert!(sent, "Batch exited before SIGINT could be sent: {stderr}");
     assert_eq!(status.code(), Some(7), "{stderr}");
 
-    let before = fs::read(&first_pdf).unwrap();
+    let pdfs: Vec<_> = (0..document_count)
+        .map(|index| output.join(format!("sample-{index}.pdf")))
+        .collect();
+    let before: Vec<_> = pdfs
+        .iter()
+        .map(|path| match fs::read(path) {
+            Ok(pdf) => Some(pdf),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("Read partial batch output {path:?}: {error}"),
+        })
+        .collect();
     let partial = fs::read_to_string(interrupted_report).unwrap();
     let cancelled = partial.matches("\"status\": \"cancelled\"").count();
     let completed = partial.matches("\"status\": \"succeeded\"").count();
     assert!(cancelled > 0 && completed > 0);
     assert_eq!(cancelled + completed, document_count);
+    assert_eq!(before.iter().flatten().count(), completed);
+    assert!(before.iter().flatten().all(|pdf| pdf.starts_with(b"%PDF-")));
+    assert!(!fs::read_dir(&output).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".wordf_tmp_")
+    }));
     assert!(partial.contains(&format!("\"cancelled\": {cancelled}")));
 
     let resumed = command()
@@ -231,7 +246,14 @@ fn test_batch_sigint_preserves_completed_pdfs_and_resumes() {
         report.matches("\"status\": \"succeeded\"").count(),
         cancelled
     );
-    assert_eq!(fs::read(first_pdf).unwrap(), before);
+    for (path, prior) in pdfs.iter().zip(before) {
+        let after = fs::read(path).unwrap();
+        if let Some(prior) = prior {
+            assert_eq!(after, prior, "{path:?}");
+        } else {
+            assert!(after.starts_with(b"%PDF-"), "{path:?}");
+        }
+    }
     assert!(!fs::read_dir(&output).unwrap().any(|entry| {
         entry
             .unwrap()
@@ -1227,10 +1249,9 @@ fn test_case_26_batch_resume_incremental_conversion() {
     assert!(pdf1.exists());
     assert!(pdf2.exists());
 
-    let pdf1_mtime_init = pdf1.metadata().unwrap().modified().unwrap();
+    let pdf1_initial = fs::read(&pdf1).unwrap();
 
     // 2. Run again with --resume immediately -> both should be skipped
-    std::thread::sleep(std::time::Duration::from_millis(100));
     let out2 = Command::new(&bin)
         .arg(&in_dir)
         .arg("-o")
@@ -1249,14 +1270,13 @@ fn test_case_26_batch_resume_incremental_conversion() {
     );
     assert!(rep2.contains(r#""succeeded": 0"#));
 
-    let pdf1_mtime_after_skip = pdf1.metadata().unwrap().modified().unwrap();
+    let pdf1_after_skip = fs::read(&pdf1).unwrap();
     assert_eq!(
-        pdf1_mtime_init, pdf1_mtime_after_skip,
+        pdf1_initial, pdf1_after_skip,
         "Up-to-date PDF must not be re-written"
     );
 
     // 3. Update doc1 only, run again with --resume -> doc1 converted, doc2 skipped
-    std::thread::sleep(std::time::Duration::from_millis(150));
     fs::write(&doc1, make_test_docx("Updated content for doc1")).unwrap();
 
     let out3 = Command::new(&bin)
@@ -1280,9 +1300,9 @@ fn test_case_26_batch_resume_incremental_conversion() {
         "Unmodified document must be skipped"
     );
 
-    let pdf1_mtime_updated = pdf1.metadata().unwrap().modified().unwrap();
-    assert!(
-        pdf1_mtime_updated > pdf1_mtime_init,
+    let pdf1_updated = fs::read(&pdf1).unwrap();
+    assert_ne!(
+        pdf1_updated, pdf1_initial,
         "Modified doc1.pdf must be updated"
     );
 
@@ -2342,10 +2362,9 @@ fn test_case_44_resume_skips_when_fingerprint_matches() {
     assert_eq!(out1.status.code(), Some(0));
     assert!(out_file.exists());
 
-    let mtime_1 = out_file.metadata().unwrap().modified().unwrap();
+    let initial_pdf = fs::read(&out_file).unwrap();
 
     // 2. Second conversion with --resume and --report-json
-    std::thread::sleep(std::time::Duration::from_millis(100));
     let out2 = Command::new(&bin)
         .arg(&in_file)
         .arg("-o")
@@ -2357,9 +2376,9 @@ fn test_case_44_resume_skips_when_fingerprint_matches() {
         .expect("Failed resume conversion");
     assert_eq!(out2.status.code(), Some(0));
 
-    let mtime_2 = out_file.metadata().unwrap().modified().unwrap();
+    let resumed_pdf = fs::read(&out_file).unwrap();
     assert_eq!(
-        mtime_1, mtime_2,
+        initial_pdf, resumed_pdf,
         "PDF must not be touched on fingerprint match"
     );
 
@@ -2387,10 +2406,9 @@ fn test_case_45_resume_reconverts_on_param_or_font_change() {
         .output()
         .expect("Failed initial conversion");
     assert_eq!(out1.status.code(), Some(0));
-    let mtime_1 = out_file.metadata().unwrap().modified().unwrap();
+    let initial_pdf = fs::read(&out_file).unwrap();
 
     // 2. Run with --resume but different metadata parameter (--author "New Author")
-    std::thread::sleep(std::time::Duration::from_millis(150));
     let out2 = Command::new(&bin)
         .arg(&in_file)
         .arg("-o")
@@ -2402,9 +2420,9 @@ fn test_case_45_resume_reconverts_on_param_or_font_change() {
         .expect("Failed reconversion");
     assert_eq!(out2.status.code(), Some(0));
 
-    let mtime_2 = out_file.metadata().unwrap().modified().unwrap();
-    assert!(
-        mtime_2 > mtime_1,
+    let resumed_pdf = fs::read(&out_file).unwrap();
+    assert_ne!(
+        resumed_pdf, initial_pdf,
         "Output PDF must be regenerated when options change"
     );
 

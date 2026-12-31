@@ -234,7 +234,6 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Duration;
 
     #[test]
     fn full_budget_job_waits_for_all_reservations() {
@@ -247,27 +246,15 @@ mod tests {
             released: Condvar::new(),
         };
 
-        thread::scope(|scope| {
-            let first = schedule.next(None).unwrap();
-            let second = schedule.next(None).unwrap();
-            assert_eq!((first.index, second.index), (0, 1));
+        let first = schedule.next(None).unwrap();
+        let second = schedule.next(None).unwrap();
+        assert_eq!((first.index, second.index), (0, 1));
+        assert_eq!(schedule.claim(&mut schedule.state.lock().unwrap()), None);
 
-            let (started, pending) = mpsc::channel();
-            let (claimed, result) = mpsc::channel();
-            let schedule = &schedule;
-            scope.spawn(move || {
-                started.send(()).unwrap();
-                let exclusive = schedule.next(None).unwrap();
-                claimed.send(exclusive.index).unwrap();
-            });
-
-            pending.recv().unwrap();
-            drop(first);
-            let before_release = result.recv_timeout(Duration::from_millis(25));
-            drop(second);
-            assert_eq!(before_release, Err(mpsc::RecvTimeoutError::Timeout));
-            assert_eq!(result.recv().unwrap(), 2);
-        });
+        drop(first);
+        assert_eq!(schedule.claim(&mut schedule.state.lock().unwrap()), None);
+        drop(second);
+        assert_eq!(schedule.next(None).unwrap().index, 2);
 
         assert_eq!(schedule.next(None).unwrap().index, 3);
         assert!(schedule.next(None).is_none());
