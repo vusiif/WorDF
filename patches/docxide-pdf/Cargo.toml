@@ -98,6 +98,7 @@ version = "0.21"
 
 [dependencies.subsetter]
 version = "0.2"
+default-features = false
 
 [dependencies.ttf-parser]
 version = "0.25"
@@ -108,7 +109,7 @@ version = "0.1.5"
 [dependencies.zip]
 version = "9.9"
 default-features = false
-features = ["deflate"]
+features = ["deflate-flate2-zlib-rs"]
 
 [dev-dependencies.env_logger]
 version = "0.11"
